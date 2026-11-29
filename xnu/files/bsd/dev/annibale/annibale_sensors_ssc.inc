@@ -1,13 +1,20 @@
 /*
- * Native ADSP QMI SNS_CLIENT (service 400 / 0x190, node 5) client for ambient_light & proximity.
+ * Native ADSP QMI SNS_CLIENT (service 400 / 0x190, node 5) client for ambient_light, proximity
+ * and accel.
  *
  * Uses annibale_qrtr directly (independent of Wi-Fi MHI transport setup) to:
  *   1. Look up service 400 (QMI_SNS_CLIENT, v1 inst 0) over ADSP SMEM GLINK IPCRTR.
- *   2. Query SUIDs for "ambient_light" and "proximity" via SNS_SUID_REQ (msg_id 512).
- *   3. Subscribe to discovered SUIDs via SNS_STD_ON_CHANGE_CONFIG (msg_id 514).
- *   4. Decode incoming SNS_STD_SENSOR_EVENT (1025) and SNS_PROXIMITY_EVENT (769) protobuf
- *      indications (QMI_SNS_CLIENT_REPORT_IND 0x0022) without floating-point instructions and
- *      feed annibale_sensors_report() / sensor_state.
+ *   2. Query SUIDs via SNS_SUID_REQ (msg_id 512) with register_updates set, as the Android
+ *      sensors HAL's suid_lookup does.  SNS_CLIENT comes up before the sensors registry has
+ *      loaded, so the first SUID events carry no SUID; the SUID sensor sends another event for a
+ *      data type when sensors of that type register, and that event drives the subscription.
+ *   3. Subscribe: ambient_light and proximity with SNS_STD_ON_CHANGE_CONFIG (514), accel with
+ *      SNS_STD_SENSOR_CONFIG (513) at SSC_ACCEL_RATE_F32.
+ *   4. Decode SNS_STD_SENSOR_EVENT (1025) and SNS_PROXIMITY_EVENT (769) without floating-point
+ *      instructions and feed sensor_state.  Message id 768 is SNS_SUID_EVENT only when it comes
+ *      from the SUID sensor (SUID 0xabab...); from a physical sensor it is
+ *      SNS_STD_SENSOR_PHYSICAL_CONFIG_EVENT, the stream configuration the sensor settled on.
+ * After SNS_CLIENT goes away (ADSP restart) the SUIDs are forgotten and looked up again.
  *
  * Included by annibale_sensors.c.
  */
@@ -32,7 +39,10 @@
 #define SNS_SUID_LOOKUP_HIGH            0xababababababababULL
 #define SNS_SUID_MSGID_REQ              512u
 #define SNS_SUID_MSGID_EVENT            768u
+#define SNS_STD_SENSOR_MSGID_CONFIG     513u
 #define SNS_STD_SENSOR_MSGID_ON_CHANGE  514u
+#define SNS_STD_SENSOR_MSGID_PHYS_CFG   768u    /* from a physical sensor's SUID */
+#define SSC_ACCEL_RATE_F32              0x40a00000u /* 5.0 Hz, sns_std_sensor_config.sample_rate */
 #define SNS_PROXIMITY_MSGID_EVENT       769u
 #define SNS_STD_SENSOR_MSGID_EVENT      1025u
 
@@ -45,10 +55,13 @@ struct ssc_suid {
 static struct annibale_qrtr_port *ssc_port;
 static uint32_t ssc_srv_node, ssc_srv_port;
 static bool ssc_srv_up;
-static bool ssc_need_suid_lookup, ssc_als_sub_pending, ssc_prox_sub_pending;
+static bool ssc_need_suid_lookup, ssc_als_sub_pending, ssc_prox_sub_pending, ssc_accel_sub_pending;
 static uint16_t ssc_txn_id;
-static struct ssc_suid ssc_als_suid, ssc_prox_suid;
+static struct ssc_suid ssc_als_suid, ssc_prox_suid, ssc_accel_suid;
 static uint32_t ssc_resp_logs, ssc_als_logs, ssc_prox_logs, ssc_ind_count, ssc_rx_diag_logs;
+static uint32_t ssc_cfg_logs, ssc_accel_count;
+static int32_t ssc_accel_milli[3];   /* latest accel sample, milli m/s^2 in the sensor frame */
+static uint64_t ssc_accel_ts;
 
 /* Integer-only IEEE-754 binary32 -> non-negative integer conversion (safe in XNU kernel context). */
 static uint32_t
@@ -71,6 +84,30 @@ ssc_f32_bits_to_u32(uint32_t bits, uint32_t max_val)
 	}
 	uint32_t val = shift >= 23u ? (mant << (shift - 23u)) : (mant >> (23u - shift));
 	return val > max_val ? max_val : val;
+}
+
+/* Integer-only IEEE-754 binary32 -> value * 1000, saturated to int32 (NaN reads as 0). */
+static int32_t
+ssc_f32_bits_to_milli(uint32_t bits)
+{
+	uint32_t exp = (bits >> 23) & 0xffu;
+	uint64_t m = (uint64_t)((1u << 23) | (bits & 0x7fffffu)) * 1000u;
+	int32_t shift = (int32_t)exp - 150;
+
+	if (exp == 0 || (exp == 0xffu && (bits & 0x7fffffu) != 0)) {
+		return 0;
+	}
+	if (exp == 0xffu || shift > 20) {
+		m = INT32_MAX;
+	} else if (shift >= 0) {
+		m <<= shift;
+	} else {
+		m = shift <= -64 ? 0 : m >> -shift;
+	}
+	if (m > INT32_MAX) {
+		m = INT32_MAX;
+	}
+	return (bits >> 31) != 0 ? -(int32_t)m : (int32_t)m;
 }
 
 /* ---- Minimal bounds-checked Protobuf encoder --------------------------------------------------- */
@@ -400,8 +437,62 @@ ssc_handle_suid_event(const uint8_t *buf, size_t len)
 	} else if (strcmp(dtype, "proximity") == 0 && !ssc_prox_suid.valid) {
 		ssc_prox_suid = first;
 		ssc_prox_sub_pending = true;
+	} else if (strcmp(dtype, "accel") == 0 && !ssc_accel_suid.valid) {
+		ssc_accel_suid = first;
+		ssc_accel_sub_pending = true;
 	}
 	lck_mtx_unlock(&sensors_lck);
+}
+
+static bool
+ssc_suid_is(const struct ssc_suid *uid, const struct ssc_suid *known)
+{
+	return known->valid && uid->low == known->low && uid->high == known->high;
+}
+
+/* sns_std_sensor_physical_config_event: field 1 is the sample rate the sensor runs at. */
+static void
+ssc_handle_physical_config(const struct ssc_suid *uid, const uint8_t *buf, size_t len)
+{
+	struct pb_reader r = { buf, len, 0 };
+	uint32_t rate = 0;
+
+	while (r.pos < r.len) {
+		uint64_t tag = 0;
+		if (!pb_get_varint(&r, &tag)) break;
+		uint32_t field = (uint32_t)(tag >> 3), wire = (uint32_t)(tag & 7u);
+		if (field == 1u && wire == 5u) {
+			if (!pb_get_fixed32(&r, &rate)) break;
+		} else if (!pb_skip_field(&r, wire)) {
+			break;
+		}
+	}
+	if (ssc_cfg_logs < 8u) {
+		ssc_cfg_logs++;
+		say("sensors-ssc: %s stream config: %u Hz\n",
+		    ssc_suid_is(uid, &ssc_accel_suid) ? "accel" : (ssc_suid_is(uid, &ssc_als_suid) ? "ambient_light" :
+		    (ssc_suid_is(uid, &ssc_prox_suid) ? "proximity" : "sensor")), ssc_f32_bits_to_u32(rate, 100000u));
+	}
+}
+
+/* sns_std_sensor_event data[0..2]: x, y, z in m/s^2. */
+static void
+ssc_handle_accel_sample(const uint32_t *f32, uint32_t n, uint64_t status)
+{
+	if (n < 3u) {
+		return;
+	}
+	lck_mtx_lock(&sensors_lck);
+	for (uint32_t i = 0; i < 3u; i++) {
+		ssc_accel_milli[i] = ssc_f32_bits_to_milli(f32[i]);
+	}
+	ssc_accel_ts = mach_absolute_time();
+	ssc_accel_count++;
+	lck_mtx_unlock(&sensors_lck);
+	if (ssc_accel_count <= 8u || ssc_accel_count % 300u == 0) {
+		say("sensors-ssc: accel #%u x=%d y=%d z=%d mm/s^2 status=%llu\n", ssc_accel_count,
+		    ssc_accel_milli[0], ssc_accel_milli[1], ssc_accel_milli[2], (unsigned long long)status);
+	}
 }
 
 static void
@@ -438,7 +529,9 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 	if (n == 0) {
 		return;
 	}
-	if (ssc_als_suid.valid && uid->low == ssc_als_suid.low && uid->high == ssc_als_suid.high) {
+	if (ssc_suid_is(uid, &ssc_accel_suid)) {
+		ssc_handle_accel_sample(f32, n, status);
+	} else if (ssc_suid_is(uid, &ssc_als_suid)) {
 		uint32_t lux = ssc_f32_bits_to_u32(f32[0], 100000u);
 		uint32_t raw = n >= 2u ? ssc_f32_bits_to_u32(f32[1], 1000000u) : lux * 4u;
 		lck_mtx_lock(&sensors_lck);
@@ -535,8 +628,11 @@ ssc_decode_event_msg(const uint8_t *pb, size_t pb_len)
 				}
 			}
 			if (epayload != NULL) {
-				if (msg_id == SNS_SUID_MSGID_EVENT) {
+				if (msg_id == SNS_SUID_MSGID_EVENT && uid.low == SNS_SUID_LOOKUP_LOW &&
+				    uid.high == SNS_SUID_LOOKUP_HIGH) {
 					ssc_handle_suid_event(epayload, epayload_len);
+				} else if (msg_id == SNS_STD_SENSOR_MSGID_PHYS_CFG) {
+					ssc_handle_physical_config(&uid, epayload, epayload_len);
 				} else if (msg_id == SNS_STD_SENSOR_MSGID_EVENT) {
 					ssc_handle_std_sensor_event(&uid, epayload, epayload_len);
 				} else if (msg_id == SNS_PROXIMITY_MSGID_EVENT) {
@@ -629,7 +725,10 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 	}
 	lck_mtx_lock(&sensors_lck);
 	if (!arrived) {
+		/* A restarted SSC hands out its sensors again; subscriptions start over from the lookup. */
 		ssc_srv_up = false;
+		ssc_als_suid.valid = ssc_prox_suid.valid = ssc_accel_suid.valid = false;
+		ssc_als_sub_pending = ssc_prox_sub_pending = ssc_accel_sub_pending = false;
 		lck_mtx_unlock(&sensors_lck);
 		return;
 	}
@@ -644,8 +743,8 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 static void
 sensors_ssc_tick(void)
 {
-	bool up, do_lookup, do_als, do_prox;
-	struct ssc_suid als_suid, prox_suid;
+	bool up, do_lookup, do_als, do_prox, do_accel;
+	struct ssc_suid als_suid, prox_suid, accel_suid;
 
 	if (ssc_port == NULL) {
 		return;
@@ -666,6 +765,9 @@ sensors_ssc_tick(void)
 	do_prox = ssc_srv_up && ssc_prox_sub_pending && ssc_prox_suid.valid;
 	ssc_prox_sub_pending = false;
 	prox_suid = ssc_prox_suid;
+	do_accel = ssc_srv_up && ssc_accel_sub_pending && ssc_accel_suid.valid;
+	ssc_accel_sub_pending = false;
+	accel_suid = ssc_accel_suid;
 	lck_mtx_unlock(&sensors_lck);
 
 	if (do_lookup) {
@@ -681,6 +783,13 @@ sensors_ssc_tick(void)
 	if (do_prox) {
 		int err = ssc_send_pb(prox_suid.low, prox_suid.high, SNS_STD_SENSOR_MSGID_ON_CHANGE, NULL, 0);
 		say("sensors-ssc: subscribed proximity (on-change) err=%d\n", err);
+	}
+	if (do_accel) {
+		uint8_t cfg[8];
+		struct pb_writer w = { cfg, sizeof(cfg), 0, false };
+		pb_put_fixed32(&w, 1u, SSC_ACCEL_RATE_F32);
+		int err = ssc_send_pb(accel_suid.low, accel_suid.high, SNS_STD_SENSOR_MSGID_CONFIG, cfg, w.pos);
+		say("sensors-ssc: subscribed accel (stream %u Hz) err=%d\n", ssc_f32_bits_to_u32(SSC_ACCEL_RATE_F32, 1000u), err);
 	}
 }
 

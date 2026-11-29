@@ -69,9 +69,9 @@ struct annibale_qrtr_ops {
 
 static struct annibale_qrtr_port g_mock_port = { 1 };
 static uint32_t g_qrtr_tx_count = 0;
-static uint8_t g_qrtr_tx_pkts[8][256];
-static size_t g_qrtr_tx_lens[8];
-static uint32_t g_qrtr_tx_nodes[8], g_qrtr_tx_ports[8];
+static uint8_t g_qrtr_tx_pkts[16][256];
+static size_t g_qrtr_tx_lens[16];
+static uint32_t g_qrtr_tx_nodes[16], g_qrtr_tx_ports[16];
 static uint32_t g_qrtr_lookup_svc = 0, g_qrtr_fresh_calls = 0;
 void annibale_qrtr_fresh(void) { g_qrtr_fresh_calls++; }
 
@@ -81,7 +81,7 @@ static struct annibale_qrtr_port *mock_open(annibale_qrtr_receive_t rx, annibale
 }
 static int mock_send(struct annibale_qrtr_port *p, uint32_t node, uint32_t port, const void *data, size_t len) {
     (void)p;
-    assert(g_qrtr_tx_count < 8 && len <= 256);
+    assert(g_qrtr_tx_count < 16 && len <= 256);
     memcpy(g_qrtr_tx_pkts[g_qrtr_tx_count], data, len);
     g_qrtr_tx_lens[g_qrtr_tx_count] = len;
     g_qrtr_tx_nodes[g_qrtr_tx_count] = node;
@@ -327,6 +327,66 @@ int main(void) {
             if (memcmp(g_qrtr_tx_pkts[0] + i, want_susp, sizeof(want_susp)) == 0) found_susp = true;
         }
         assert(found_susp);
+    }
+
+    /* 7. accel: integer float -> milli, SUID events routed by source SUID, SNS_STD_SENSOR_CONFIG
+     * subscription after the SUID sensor reports accel, samples, and a fresh start after SSC restart. */
+    assert(ssc_f32_bits_to_milli(0x411ce80au) == 9806 && ssc_f32_bits_to_milli(0xc11ce80au) == -9806);
+    assert(ssc_f32_bits_to_milli(0x3f000000u) == 500 && ssc_f32_bits_to_milli(0u) == 0);
+    assert(ssc_f32_bits_to_milli(0x501502f9u) == INT32_MAX && ssc_f32_bits_to_milli(0xd01502f9u) == -INT32_MAX);
+    assert(ssc_f32_bits_to_milli(0x7fc00000u) == 0);
+    const uint64_t acc_lo = 0x2122232425262728ULL, acc_hi = 0x3132333435363738ULL;
+    {
+        /* msg 768 from the ambient_light SUID is its physical config event, never a SUID answer. */
+        uint8_t sb[24]; struct pb_writer sw = { sb, sizeof(sb), 0, false };
+        pb_put_fixed64(&sw, 1u, acc_lo); pb_put_fixed64(&sw, 2u, acc_hi);
+        struct pb_writer ew = { ep, sizeof(ep), 0, false };
+        pb_put_len_delim(&ew, 1u, "accel", 5u);
+        pb_put_len_delim(&ew, 2u, sb, sw.pos);
+        uint32_t cfg_before = ssc_cfg_logs;
+        size_t plen = build_event_msg(pb, sizeof(pb), als_lo, als_hi, SNS_STD_SENSOR_MSGID_PHYS_CFG, ep, ew.pos);
+        size_t qlen = build_qmi_ind(qmi, pb, plen);
+        ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
+        assert(!ssc_accel_suid.valid && ssc_cfg_logs == cfg_before + 1u);
+        /* The SUID sensor's own update for "accel" (register_updates) starts the stream. */
+        plen = build_event_msg(pb, sizeof(pb), SNS_SUID_LOOKUP_LOW, SNS_SUID_LOOKUP_HIGH, SNS_SUID_MSGID_EVENT, ep, ew.pos);
+        qlen = build_qmi_ind(qmi, pb, plen);
+        ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
+        assert(ssc_accel_suid.valid && ssc_accel_suid.low == acc_lo && ssc_accel_suid.high == acc_hi);
+        uint32_t tx_before = g_qrtr_tx_count;
+        sensors_ssc_tick();
+        assert(g_qrtr_tx_count == tx_before + 1u);
+        const uint8_t want_msgid[5] = { 0x15u, 0x01u, 0x02u, 0x00u, 0x00u };       /* msg_id 513 */
+        const uint8_t want_rate[5] = { 0x0du, 0x00u, 0x00u, 0xa0u, 0x40u };        /* sample_rate 5.0 */
+        bool has_id = false, has_rate = false;
+        for (size_t i = 0; i + 5u <= g_qrtr_tx_lens[tx_before]; i++) {
+            has_id |= memcmp(g_qrtr_tx_pkts[tx_before] + i, want_msgid, 5u) == 0;
+            has_rate |= memcmp(g_qrtr_tx_pkts[tx_before] + i, want_rate, 5u) == 0;
+        }
+        assert(has_id && has_rate);
+        sensors_ssc_tick();
+        assert(g_qrtr_tx_count == tx_before + 1u); /* subscribed once */
+    }
+    {
+        uint32_t vals[3] = { 0u, 0xc11ce80au, 0x3f000000u };
+        struct pb_writer ew = { ep, sizeof(ep), 0, false };
+        pb_put_len_delim(&ew, 1u, vals, sizeof(vals));
+        pb_put_tag(&ew, 2u, 0u); pb_put_varint(&ew, 3u);
+        size_t plen = build_event_msg(pb, sizeof(pb), acc_lo, acc_hi, SNS_STD_SENSOR_MSGID_EVENT, ep, ew.pos);
+        size_t qlen = build_qmi_ind(qmi, pb, plen);
+        uint32_t lux_before = sensor_state.sample.als_lux;
+        ssc_qrtr_rx(NULL, 5u, 18u, qmi, qlen);
+        assert(ssc_accel_count == 1u && ssc_accel_milli[0] == 0 && ssc_accel_milli[1] == -9806 && ssc_accel_milli[2] == 500);
+        assert(sensor_state.sample.als_lux == lux_before);
+    }
+    {
+        /* SSC restart: SUIDs are dropped, the next arrival looks everything up again. */
+        ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 18u);
+        assert(!ssc_als_suid.valid && !ssc_prox_suid.valid && !ssc_accel_suid.valid);
+        ssc_qrtr_server(NULL, true, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 18u);
+        uint32_t tx_before = g_qrtr_tx_count;
+        sensors_ssc_tick();
+        assert(g_qrtr_tx_count == tx_before + 4u);
     }
 
     /* Truncated / malformed QMI & protobuf fuzzing */

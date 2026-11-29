@@ -897,8 +897,7 @@ static void glink_poll_rx(void)
 		annibale_qrtr_input(ipcrtr_pkt, ipcrtr_len);
 		kfree_data(ipcrtr_pkt, ipcrtr_len);
 	}
-	adsp_fastrpc_service();
-	if (!ipcrtr_attach && ipcrtr_pkt == NULL && !adsp_fastrpc_has_pending()) break;
+	if (!ipcrtr_attach && ipcrtr_pkt == NULL) break; /* FastRPC replies wait for the annibale-fastrpc thread */
 	}
 }
 
@@ -1174,7 +1173,7 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 	annibale_tftp_start(TFTP_INST_ADSP);
 	for (;;) {
 		glink_poll_rx();
-		adsp_fastrpc_service();
+		adsp_fastrpc_thread_start();
 		annibale_tftp_poll(glink_poll_rx);
 		sleep_ms(annibale_audio_reach_is_active() ? 1 : (glink_gpr_our_cid == 0 ? 5 : 20));
 	}
