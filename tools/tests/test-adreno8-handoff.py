@@ -86,6 +86,8 @@ static uint64_t clock_ns;
 #define GMU_FW_INIT_RESULT 12
 #define GMU_FW_FAILED 0xe00
 void adreno8_gpu_hang_dump(void) {}
+/* adreno8_context.c's isolation of a faulting context: none here, so HFI 150 stays fatal */
+static bool adreno8_context_record_fault(uint32_t ctx, uint32_t ts, uint32_t err) { (void)ctx; (void)ts; (void)err; return false; }
 /* The transport's gpu_tl lines and GMU interrupt: gpu_tl stays off and no case attaches the interrupt. */
 typedef int kern_return_t;
 typedef void *event_t;

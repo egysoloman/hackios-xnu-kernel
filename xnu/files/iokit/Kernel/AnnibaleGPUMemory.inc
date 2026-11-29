@@ -190,6 +190,7 @@ AnnibaleGPUUserClient::clientClose(void)
 
 	if (fBuffers != NULL) {
 		IOLockLock(gGPULock);
+		enlist(false);
 		/* what the client had the GPU do last may still be going on, in these buffers */
 		if (annibale_gpu_ready()) {
 			bool waited = false;
@@ -238,6 +239,11 @@ AnnibaleGPUUserClient::clientClose(void)
 void
 AnnibaleGPUUserClient::free(void)
 {
+	if (fBuffers != NULL) {
+		IOLockLock(gGPULock);
+		enlist(false);
+		IOLockUnlock(gGPULock);
+	}
 	if (fKept != NULL) {
 		IODelete(fKept, struct gpu_kept, GPU_KEPT);
 		fKept = NULL;
@@ -364,6 +370,117 @@ AnnibaleGPUUserClient::gemInfo(struct msm_gem_info * request)
 	return ret;
 }
 
+#define GPU_CLIENTS             64      /* clients a reclaim reaches; one past them is served all the same */
+#define GPU_RECLAIM_WAIT_MS     50      /* how long a reservation waits for the GPU to finish with buffers given back */
+
+/* Every started client, so that a reclaim reaches what the others hold. With the lock held. */
+static AnnibaleGPUUserClient * gGPUClients[GPU_CLIENTS];
+
+/* With the lock held: into the list of clients, or out of it. */
+void
+AnnibaleGPUUserClient::enlist(bool in)
+{
+	for (uint32_t i = 0; i < GPU_CLIENTS; i++) {
+		if (gGPUClients[i] == (in ? NULL : this)) {
+			gGPUClients[i] = in ? this : NULL;
+			return;
+		}
+	}
+}
+
+/*
+ * With the lock held, after a reservation of `size` bytes found no free span. Every program is in
+ * the one address space here (gemInfo), so what any client holds for reuse is room another one
+ * cannot have: the kept buffers of every client go back, and so do the buffers given back while
+ * the GPU was busy once it is done with them, and the reservation is asked again. Buffers the GPU
+ * is not done with yet are waited for, GPU_RECLAIM_WAIT_MS at most, with the lock let go of
+ * meanwhile: newBuffer() reserves before it takes a handle for that reason. The answer is what
+ * annibale_gpu_address() answers; a client closed during the wait is answered "not ready".
+ */
+uint64_t
+AnnibaleGPUUserClient::reclaimSpace(uint64_t size, uint32_t * refusal, struct gpu_garbage * garbage)
+{
+	static uint64_t saidAt;
+	static uint32_t unsaidFound, unsaidRefused;
+	uint64_t began = mach_absolute_time(), elapsed, address = 0, kept = 0, live = 0;
+	uint32_t given = 0, clients = 0, pending = 0;
+	bool enlisted = false;
+
+	for (uint32_t i = 0; i < GPU_CLIENTS; i++) {
+		enlisted = enlisted || gGPUClients[i] == this;
+	}
+	for (;;) {
+		bool listed = false;
+
+		clients = 0;
+		pending = 0;
+		for (uint32_t i = 0; i <= GPU_CLIENTS; i++) {
+			AnnibaleGPUUserClient * c = i < GPU_CLIENTS ? gGPUClients[i] : (enlisted ? NULL : this);
+			uint32_t had;
+
+			if (c == NULL) {
+				continue;
+			}
+			listed = listed || c == this;
+			had = c->fLeftCount;
+			c->reap(garbage, 0);
+			given += had - c->fLeftCount;
+			for (uint32_t k = 0; k < GPU_KEPT; k++) {
+				uint64_t bytes = c->fKept[k].memory != NULL ? c->fKept[k].size : 0;
+
+				if (!c->dropKept(&c->fKept[k], garbage)) {
+					*refusal = GPU_REFUSE_NOT_READY;
+					return 0;
+				}
+				kept += bytes;
+			}
+			pending = pending != 0 || c->fLeftCount == 0 ? pending : c->fLeft[0].fence;
+			clients++;
+		}
+		if (!listed) {
+			*refusal = GPU_REFUSE_NOT_READY;
+			return 0;
+		}
+		address = annibale_gpu_address(size, refusal);
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &elapsed);
+		if (address != 0 || *refusal != GPU_REFUSE_NO_RANGE || pending == 0 ||
+		    elapsed >= GPU_RECLAIM_WAIT_MS * NSEC_PER_MSEC ||
+		    !gpuWait(pending, GPU_RECLAIM_WAIT_MS - elapsed / NSEC_PER_MSEC)) {
+			break;
+		}
+	}
+	/* one line a second at most, with what the reclaims since the last one came to */
+	uint64_t since;
+
+	absolutetime_to_nanoseconds(mach_absolute_time() - saidAt, &since);
+	if (saidAt != 0 && since < NSEC_PER_SEC) {
+		unsaidFound += address != 0;
+		unsaidRefused += address == 0;
+		return address;
+	}
+	saidAt = mach_absolute_time();
+	for (uint32_t i = 0; i < GPU_CLIENTS; i++) {
+		live += gGPUClients[i] != NULL ? gGPUClients[i]->fBufferBytes : 0;
+	}
+	IOLog("AnnibaleGPU: reclaim for a buffer of %llu KB: %u clients gave back %llu MB kept for reuse and %u buffers "
+	    "the GPU had been busy with, %llu ms waited for the GPU, %llu MB left in their buffers: %s; since the last "
+	    "line %u more found room this way and %u were refused\n", size >> 10, clients, kept >> 20, given,
+	    elapsed / NSEC_PER_MSEC, live >> 20, address != 0 ? "room found" : "refused", unsaidFound, unsaidRefused);
+	unsaidFound = unsaidRefused = 0;
+	for (uint32_t i = 0; address == 0 && i < GPU_CLIENTS; i++) {
+		AnnibaleGPUUserClient * c = gGPUClients[i];
+		char name[24] = "";
+
+		if (c == NULL) {
+			continue;
+		}
+		proc_name(c->fPid, name, sizeof(name));
+		IOLog("AnnibaleGPU: client %s[%d]: %llu MB in %u buffers, %u given back the GPU is not done with\n", name,
+		    c->fPid, c->fBufferBytes >> 20, c->fBufferCount, c->fLeftCount);
+	}
+	return address;
+}
+
 /*
  * A handle and addresses of the GPU's for `size` bytes of a memory descriptor, from byte `from`
  * of it on (wired memory; both in whole pages). With the lock held; NULL: allocation or mapping
@@ -374,7 +491,8 @@ AnnibaleGPUUserClient::gemInfo(struct msm_gem_info * request)
  * that came to be known).
  */
 struct gpu_buffer *
-AnnibaleGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle, IOReturn * error)
+AnnibaleGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle, IOReturn * error,
+    struct gpu_garbage * garbage)
 {
 	struct gpu_buffer * b = NULL;
 	bool mapped = true;
@@ -386,6 +504,18 @@ AnnibaleGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uin
 	if (size == 0 || from > memory->getLength() ||
 	    size > memory->getLength() - from || ((from | size) & 4095) != 0) {
 		*error = kIOReturnBadArgument;
+		return NULL;
+	}
+	uint32_t refusal = 0;
+	uint64_t address = annibale_gpu_address(size, &refusal);
+
+	if (address == 0 && refusal == GPU_REFUSE_NO_RANGE) {
+		address = reclaimSpace(size, &refusal, garbage);
+	}
+	if (address == 0) {
+		/* adreno8's own lines say the same refusal in words */
+		*error = refusal == GPU_REFUSE_NO_RANGE ? kIOReturnNoSpace :
+		    refusal == GPU_REFUSE_NO_TABLE ? kIOReturnVMError : kIOReturnNotReady;
 		return NULL;
 	}
 	for (uint32_t n = 0; n < GPU_BUFFERS; n++) {
@@ -400,17 +530,11 @@ AnnibaleGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uin
 	}
 	if (b == NULL) {
 		IOLog("AnnibaleGPU: no handles left for a buffer of %llu bytes\n", size);
+		(void)gpuReleaseMapping(address, size);
 		*error = kIOReturnNoResources;
 		return NULL;
 	}
-	uint32_t refusal = 0;
-
-	if ((b->address = annibale_gpu_address(size, &refusal)) == 0) {
-		/* adreno8's own lines say the same refusal in words */
-		*error = refusal == GPU_REFUSE_NO_RANGE ? kIOReturnNoSpace :
-		    refusal == GPU_REFUSE_NO_TABLE ? kIOReturnVMError : kIOReturnNotReady;
-		return NULL;
-	}
+	b->address = address;
 	/* one entry for each 4 KB, one lookup for each physically contiguous run of them */
 	addr64_t phys = 0;
 	IOByteCount length = 0;
@@ -693,7 +817,7 @@ AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova, str
 	gGPUStat.locking += mach_absolute_time() - allocated;
 	IOReturn error = kIOReturnNoMemory;
 
-	b = newBuffer(memory, 0, size, request->flags, &request->handle, &error);
+	b = newBuffer(memory, 0, size, request->flags, &request->handle, &error, &garbage);
 	if (b != NULL) {
 		b->kernel = (uint8_t *) memory->getBytesNoCopy();
 		b->pooled = true;
@@ -706,6 +830,7 @@ AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova, str
 		__atomic_store_n(&b->memory, memory, __ATOMIC_RELEASE);
 	}
 	ioUnlock(io, acq);
+	gpuGarbageFlush(&garbage);
 	if (b == NULL) {
 		memory->release();
 		return error;
@@ -776,11 +901,12 @@ AnnibaleGPUUserClient::surfaceBuffer(struct annibale_surface * request, struct g
 		}
 	}
 	IOReturn error = kIOReturnNoMemory;
+	struct gpu_garbage garbage = {};
 
 	if (b != NULL) {
 		memory->release();
 		MiniIOSurfaceDrop(s);
-	} else if ((b = newBuffer(pixelsMemory, pixelsOffset, size, 0, &request->handle, &error)) != NULL) {
+	} else if ((b = newBuffer(pixelsMemory, pixelsOffset, size, 0, &request->handle, &error, &garbage)) != NULL) {
 		b->kernel = s->kpixels;
 		b->surface = s;
 		b->pooled = false;
@@ -800,6 +926,7 @@ AnnibaleGPUUserClient::surfaceBuffer(struct annibale_surface * request, struct g
 		}
 	}
 	ioUnlock(io, acq);
+	gpuGarbageFlush(&garbage);
 	if (b == NULL) {
 		memory->release();
 		MiniIOSurfaceDrop(s);
@@ -854,16 +981,18 @@ AnnibaleGPUUserClient::memoryBuffer(struct annibale_memory * request, struct gpu
 	}
 	uint64_t acq = ioLock(io, kAnnibaleMemory);
 	IOReturn error = kIOReturnNoMemory;
+	struct gpu_garbage garbage = {};
 
 	if (gGPUReported || !annibale_gpu_ready()) {
 		error = kIOReturnNotReady;
-	} else if ((b = newBuffer(memory, 0, request->size, flags, &request->handle, &error)) != NULL) {
+	} else if ((b = newBuffer(memory, 0, request->size, flags, &request->handle, &error, &garbage)) != NULL) {
 		b->kernel = NULL;
 		b->pooled = false;
 		/* the memory reference is the slot's validity, published last for gemInfo's lock-free read */
 		__atomic_store_n(&b->memory, memory, __ATOMIC_RELEASE);
 	}
 	ioUnlock(io, acq);
+	gpuGarbageFlush(&garbage);
 	if (b == NULL) {
 		memory->release();
 		return error;

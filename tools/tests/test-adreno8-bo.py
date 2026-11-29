@@ -7,6 +7,8 @@ BO operation, and the ownership checks. Each mutation of adreno8_bo.c below has 
 Dropped: the unmap that waited for EOP and GPU idle, since AnnibaleGPUMemory.inc's freeBuffer() now
 unmaps only after the last submission retired (tools/test-annibale-gpu-lifetime.py checks that).
 Dropped: the refill of a released hole from the lowest free page, replaced by the next-fit cursor.
+FIRST_FIT compares adreno8_space_find_range with a page-by-page first fit over fragmented space; the
+mutations of adreno8_smmu.c's walk past entries in use have to fail it.
 """
 from pathlib import Path
 import runpy
@@ -46,10 +48,13 @@ bool adreno8_context_wait_idle(const char *why) {
 '''
 
 CASES = r'''
+#include <unistd.h>
 enum { NORMAL, BAD_SIZE_0, BAD_SIZE_1, BAD_SIZE_4095, BAD_SIZE_MAX, BAD_SIZE_4G, TABLE_FAIL,
        TWO_LEAVES, PA_ZERO, PA_UNALIGNED, PA_LIMIT, PA_MAX, UNMAP_FOREIGN, RELEASE_FOREIGN, DOUBLE_MAP,
        COMMIT_SYNC, RELEASE_MAPPED, HEALTH, UNMAP_SYNC, CORRUPT_PTE, GMU_TAG, SECURE_TAG,
-       REVERSE_MAP, CHECK_WINDOW, GUARD_ALLOC, GUARD_CHANGED, COHERENT, CURSOR, MODES };
+       REVERSE_MAP, CHECK_WINDOW, GUARD_ALLOC, GUARD_CHANGED, COHERENT, CURSOR, FIRST_FIT, CENSUS, MODES };
+static uint32_t fit_seed = 12345;
+static uint32_t fit_next(void) { fit_seed = fit_seed * 1103515245u + 12345u; return fit_seed >> 8; }
 static vm_offset_t startup_memory;
 static uint64_t startup_pte;
 static void fresh(void) {
@@ -173,6 +178,81 @@ int main(int argc, char **argv) {
         /* one that ends past BO_WINDOW sends the next search back to the start, where it finds that room */
         assert(bo_reserve(BO_WINDOW) == c + 8192);
         assert(bo_reserve(4096) == a && adreno8_bo_ready() && !closed);
+        release_all(); return 0;
+    }
+    if (mode == CENSUS) {
+        /* a refusal's line: the live buffers, how much of the range is free, in how many runs, the longest */
+        const uint64_t mb = 1u << 20, range = ADRENO8_GPU_IOVA_END - ADRENO8_GPU_IOVA_START;
+        uint64_t a = bo_reserve(mb), b = bo_reserve(mb), c = bo_reserve(mb);
+        assert(a && b == a + mb + 4096 && c == b + mb + 4096 && bo_held_count == 3 && bo_held_bytes == 3 * (mb + 4096));
+        assert(adreno8_bo_release(b, mb) && bo_held_count == 2 && bo_held_bytes == 2 * (mb + 4096));
+        FILE *said = tmpfile();
+        int out = dup(1);
+        fflush(stdout);
+        dup2(fileno(said), 1);
+        assert(!bo_reserve(range) && last_refusal == ADRENO8_BO_REFUSE_NO_RANGE);
+        fflush(stdout);
+        dup2(out, 1);
+        rewind(said);
+        char line[512] = "";
+        unsigned long long kb, held, free_mb, longest;
+        unsigned buffers, runs, unsaid;
+        assert(fgets(line, sizeof(line), said));
+        assert(sscanf(line, "adreno8: no GPU addresses for a buffer of %llu KB: %u buffers hold %llu MB, %llu MB free "
+            "in %u runs, the longest %llu KB; %u more", &kb, &buffers, &held, &free_mb, &runs, &longest, &unsaid) == 7);
+        assert(kb == range >> 10 && buffers == 2 && held == (2 * (mb + 4096)) >> 20 && runs == 2 && unsaid == 0);
+        assert(free_mb == (range - PAGE_SIZE - 2 * (mb + 4096)) >> 20);
+        assert(longest == (ADRENO8_GPU_IOVA_END - (c + mb + 4096)) >> 10);
+        release_all(); return 0;
+    }
+    if (mode == FIRST_FIT) {
+        /* 160 reservations with every third given back: the search that passes a run in use in one
+         * walk answers what a page-by-page first fit answers, for each size, alignment and start */
+        enum { WINDOW = 32u << 20, PAGES = WINDOW / 4096 };
+        static uint32_t used[PAGES + 1];
+        uint64_t live[160][2];
+        unsigned count = 0, found = 0, passed_runs = 0;
+        while (count < 160) {
+            uint64_t size = (uint64_t)(1 + fit_next() % 32) * 4096;
+            live[count][1] = size;
+            live[count][0] = bo_reserve(size);
+            assert(live[count][0] && live[count][0] + size < ADRENO8_GPU_IOVA_START + WINDOW / 2);
+            count++;
+        }
+        for (unsigned i = 0; i < count; i += 3) assert(adreno8_bo_release(live[i][0], live[i][1]));
+        /* single entries in use inside the holes: a walk that starts a page late passes the room after one */
+        uint64_t *lone[64];
+        unsigned lones = 0;
+        for (unsigned i = 1; i + 1 < PAGES / 2 && lones < 64; i += 2 + fit_next() % 64) {
+            uint64_t *e[3];
+            for (unsigned j = 0; j < 3; j++)
+                e[j] = adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START + (i - 1 + j) * 4096);
+            if (e[0] && e[1] && e[2] && !*e[0] && !*e[1] && !*e[2]) { *e[1] = ADRENO8_PTE_EXTERNAL; lone[lones++] = e[1]; }
+        }
+        assert(lones > 8);
+        for (unsigned i = 0; i < PAGES; i++) {
+            uint64_t *entry = adreno8_space_entry(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START + i * 4096);
+            used[i + 1] = used[i] + (entry != NULL && *entry != 0);
+        }
+        const uint32_t sizes[] = {4096, 8192, 65536, 200704, 1u << 20, 3u << 20};
+        const uint32_t aligns[] = {4096, 65536, 2u << 20};
+        for (unsigned s = 0; s < 6; s++) for (unsigned a = 0; a < 3; a++) for (unsigned k = 0; k < 8; k++) {
+            uint32_t start = ADRENO8_GPU_IOVA_START + (k == 0 ? 0 : (fit_next() % (PAGES / 2)) * 4096);
+            uint32_t end = k == 7 ? start + sizes[s] + 4096 : ADRENO8_GPU_IOVA_START + WINDOW, got = 0, want = 0;
+            bool have = false;
+            for (uint64_t c = ((uint64_t)start + aligns[a] - 1) & ~(uint64_t)(aligns[a] - 1);
+                 c + sizes[s] <= end && !have; c += aligns[a]) {
+                uint64_t p = (c - ADRENO8_GPU_IOVA_START) / 4096;
+                if (used[p + sizes[s] / 4096] == used[p]) { want = (uint32_t)c; have = true; }
+            }
+            assert(adreno8_space_find_range(&adreno8_gpu_space, start, end, sizes[s], aligns[a], &got) == have);
+            assert(!have || got == want);
+            found += have;
+            passed_runs += have && want > ((uint64_t)start + aligns[a] - 1) / aligns[a] * aligns[a];
+        }
+        /* some answers lie past a run in use, and some short ranges hold no room at all */
+        assert(found > 0 && found < 144 && passed_runs > 0);
+        for (unsigned i = 0; i < lones; i++) *lone[i] = 0;
         release_all(); return 0;
     }
     uint64_t size = mode == TWO_LEAVES ? (2u << 20) + 4096 : 3 * 4096;
@@ -309,6 +389,17 @@ MUTATIONS = (
      'if (!entry) return bo_fail("unmap ownership");'),
     ("map without the external tag", "*entry = phys | adreno8_bo_attributes(prot) | ADRENO8_PTE_EXTERNAL;",
      "*entry = phys | adreno8_bo_attributes(prot);"),
+    ("tables for the first leaf only", "at = ((address + at) | ((1ULL << 21) - 1)) + 1 - address", "at = span"),
+    ("a run goes on past an entry in use", "\t\t\t\trun = 0;\n\t\t\t\tcontinue;", "\t\t\t\tcontinue;"),
+    ("a leaf without a table counted in use", "if (pte != NULL && pte[i] != 0) {", "if (pte == NULL || pte[i] != 0) {"),
+    ("a release keeps its bytes", "bo_held_bytes -= size + SMMU_GRANULE;", "bo_held_bytes -= size;"),
+)
+# adreno8_smmu.c's search, which the fixture compiles from the production source
+SMMU_MUTATIONS = (
+    ("the walk past a run skips a free page", "adreno8_space_next_free(space, candidate + at + SMMU_GRANULE, end)",
+     "adreno8_space_next_free(space, candidate + at + 2 * SMMU_GRANULE, end)"),
+    ("the walk past a run ignores free entries", "if (pte[(va >> 12) & 0x1ff] == 0) {\n\t\t\t\treturn va;",
+     "if (pte[(va >> 12) & 0x1ff] == 0 && (va & 8191) == 0) {\n\t\t\t\treturn va;"),
 )
 
 
@@ -353,7 +444,15 @@ def main():
             failed = [mode for mode in range(MODES)
                       if subprocess.run([str(binary), str(mode)], capture_output=True).returncode]
             assert failed, "mutation survived: " + label
-        print(f"External BO mutations rejected: {len(MUTATIONS)}")
+        (target / "adreno8_bo.c").write_text(production)
+        for label, before, after in SMMU_MUTATIONS:
+            assert fixture["driver"].count(before) == 1, label
+            (target / "adreno8_smmu.c").write_text(fixture["driver"].replace(before, after, 1))
+            binary = build(target, 16384, "mutant")
+            failed = [mode for mode in range(MODES)
+                      if subprocess.run([str(binary), str(mode)], capture_output=True).returncode]
+            assert failed, "mutation survived: " + label
+        print(f"External BO mutations rejected: {len(MUTATIONS) + len(SMMU_MUTATIONS)}")
 
 
 if __name__ == "__main__":

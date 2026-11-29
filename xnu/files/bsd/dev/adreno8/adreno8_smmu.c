@@ -436,6 +436,30 @@ adreno8_space_publish_range(struct adreno8_gpu_space *space, uint64_t address, u
 	return synced;
 }
 
+/*
+ * The first empty entry at or after `va` and below `end`, or `end`: a run of entries in use is
+ * passed in one walk of its leaves, where restarting the search at each page of the run would
+ * look the leaf up again for every page.
+ */
+static uint64_t
+adreno8_space_next_free(struct adreno8_gpu_space *space, uint64_t va, uint64_t end)
+{
+	while (va < end) {
+		uint64_t leaf_end = (va | ((1ULL << 21) - 1)) + 1;
+		struct adreno8_space_table *leaf = adreno8_space_table(space, 2, (uint32_t)(va >> 21));
+
+		if (leaf == NULL) {
+			return va;
+		}
+		for (const uint64_t *pte = (const uint64_t *)leaf->table; va < leaf_end && va < end; va += SMMU_GRANULE) {
+			if (pte[(va >> 12) & 0x1ff] == 0) {
+				return va;
+			}
+		}
+	}
+	return end;
+}
+
 bool
 adreno8_space_find_range(struct adreno8_gpu_space *space, uint32_t start, uint32_t end,
     uint32_t size, uint32_t alignment, uint32_t *address)
@@ -475,7 +499,8 @@ adreno8_space_find_range(struct adreno8_gpu_space *space, uint32_t start, uint32
 			*address = (uint32_t)candidate;
 			return true;
 		}
-		candidate = (candidate + at + SMMU_GRANULE + alignment - 1) & ~(uint64_t)(alignment - 1);
+		candidate = (adreno8_space_next_free(space, candidate + at + SMMU_GRANULE, end) + alignment - 1) &
+		    ~(uint64_t)(alignment - 1);
 	}
 	return false;
 }

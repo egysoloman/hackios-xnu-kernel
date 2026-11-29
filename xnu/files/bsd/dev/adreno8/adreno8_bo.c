@@ -124,6 +124,50 @@ bo_range(uint64_t address, uint64_t size)
 #define BO_WINDOW       (512u << 20)
 static uint32_t bo_free_from = ADRENO8_GPU_IOVA_START;
 
+/* What the live reservations hold, guard pages included. */
+static uint64_t bo_held_bytes;
+static uint32_t bo_held_count;
+
+/*
+ * A refusal says how much of the range is free and how long its longest free run is: little free
+ * means the space is used up, much free with every run too short means it is broken up. The walk
+ * reads every leaf entry of the range (about 850 000), so the line comes at most once a second and
+ * counts the refusals it stands for.
+ */
+static void
+bo_say_no_range(uint64_t size)
+{
+	static uint64_t said_at;
+	static uint32_t unsaid;
+	uint64_t now = mach_absolute_time(), since, free_bytes = 0, run = 0, longest = 0;
+	uint32_t runs = 0;
+
+	absolutetime_to_nanoseconds(now - said_at, &since);
+	if (said_at != 0 && since < NSEC_PER_SEC) {
+		unsaid++;
+		return;
+	}
+	for (uint64_t leaf = ADRENO8_GPU_IOVA_START; leaf < ADRENO8_GPU_IOVA_END; leaf += 1ULL << 21) {
+		const uint64_t *pte = adreno8_space_entry(&adreno8_gpu_space, (uint32_t)leaf);
+
+		for (unsigned i = 0; i < 512; i++) {
+			if (pte != NULL && pte[i] != 0) {
+				run = 0;
+				continue;
+			}
+			runs += run == 0;
+			run += SMMU_GRANULE;
+			free_bytes += SMMU_GRANULE;
+			longest = run > longest ? run : longest;
+		}
+	}
+	printf("adreno8: no GPU addresses for a buffer of %llu KB: %u buffers hold %llu MB, %llu MB free in %u runs, "
+	    "the longest %llu KB; %u more refused since the last line\n", size >> 10, bo_held_count, bo_held_bytes >> 20,
+	    free_bytes >> 20, runs, longest >> 10, unsaid);
+	said_at = now;
+	unsaid = 0;
+}
+
 /*
  * The last BO_HISTORY reservations, with the process that asked and when each was given back, for
  * an SMMU fault report. Buffers are packed one after another, so a read that runs past the end of
@@ -250,14 +294,16 @@ adreno8_bo_reserve(uint64_t size, uint32_t *refusal)
 	    (!adreno8_space_find_range(&adreno8_gpu_space, from, ADRENO8_GPU_IOVA_END, (uint32_t)span, SMMU_GRANULE, &address) &&
 	    (from == ADRENO8_GPU_IOVA_START || !adreno8_space_find_range(&adreno8_gpu_space, ADRENO8_GPU_IOVA_START,
 	    ADRENO8_GPU_IOVA_END, (uint32_t)span, SMMU_GRANULE, &address)))) {
-		printf("adreno8: no GPU addresses for a buffer of %llu KB: this one buffer is refused\n", size >> 10);
+		bo_say_no_range(size);
 		*refusal = ADRENO8_BO_REFUSE_NO_RANGE;
 		return 0;
 	}
 	/* Populate tables before marking any leaf. A partial table allocation is retained on failure
 	 * and no physical BO page has been exposed yet, so only this buffer is refused: closing all
-	 * submissions here turned one missing table into a dead compositor (kernel-12377-cmd31-warm5). */
-	for (uint64_t at = 0; at < span; at += SMMU_GRANULE) {
+	 * submissions here turned one missing table into a dead compositor (kernel-12377-cmd31-warm5).
+	 * One preparation per 2 MB leaf the span touches: every 4 KB page repeated the linear lookup of
+	 * the leaf's 1 GB parent, 512 times a leaf. */
+	for (uint64_t at = 0; at < span; at = ((address + at) | ((1ULL << 21) - 1)) + 1 - address) {
 		if (!adreno8_space_prepare_page(&adreno8_gpu_space, address + at)) {
 			printf("adreno8: no page table for GPU address %#llx: a buffer of %llu KB is refused\n",
 			    address + at, size >> 10);
@@ -272,6 +318,8 @@ adreno8_bo_reserve(uint64_t size, uint32_t *refusal)
 	if (address + size < bo_mapped_low) bo_mapped_low = address + size;
 	if (address + span > bo_mapped_high) bo_mapped_high = address + span;
 	bo_note_reserve(address, size);
+	bo_held_bytes += span;
+	bo_held_count++;
 	bo_free_from = address + span < ADRENO8_GPU_IOVA_START + BO_WINDOW ? (uint32_t)(address + span) : ADRENO8_GPU_IOVA_START;
 	return address;
 }
@@ -656,5 +704,7 @@ adreno8_bo_release(uint64_t address, uint64_t size)
 	for (uint64_t at = 0; at < size; at += SMMU_GRANULE)
 		*adreno8_space_entry(&adreno8_gpu_space, (uint32_t)(address + at)) = 0;
 	bo_note_release(address, size);
+	bo_held_bytes -= size + SMMU_GRANULE;
+	bo_held_count--;
 	return true;
 }

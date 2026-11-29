@@ -458,9 +458,10 @@ rw_image_uuid(const void *addr, char *out, size_t out_size)
 	bool reused = render != NULL;
 	bool building = false;
 	if (!reused) {
-		/* the prewarm replay may be mid-build of this very key: wait for it rather
-		 * than pay the same build a second time, then read the cache again */
-		building = rw_pipe_inflight_enter(_mesa, key);
+		/* claim the key so the prewarm replay skips it; when the replay is mid-build
+		 * of it, read the cache once more and otherwise build a copy here
+		 * (annibalemetal_pipecache.inc, before rw_pipe_inflight_try_enter, says why) */
+		building = rw_pipe_inflight_try_enter(_mesa, key);
 		if (!building) {
 			render = rw_pipe_find(_mesa, key, &info);
 			reused = render != NULL;

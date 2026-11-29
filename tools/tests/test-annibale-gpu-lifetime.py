@@ -62,6 +62,7 @@ static uint64_t round_page_64(uint64_t n) { return (n + PAGE_SIZE - 1) & ~(PAGE_
 static void IOLog(const char *, ...) {}
 static void annibale_tl(const char *, ...) {}
 static void proc_selfname(char *name, int size) { snprintf(name, size, "test"); }
+static void proc_name(int, char *name, int size) { snprintf(name, size, "test"); }
 static int copyin(user_addr_t from, void *to, size_t size) {
     memcpy(to, reinterpret_cast<void *>(from), size); return 0;
 }
@@ -177,11 +178,14 @@ static bool gGPUSaidSetIova, gWaitLines, gGPUIoLog;
 static uint32_t annibale_gpu_last();
 static bool gpuWait(uint32_t fence, uint64_t milliseconds);
 static bool annibale_gpu_ready() { return ready; }
+static uint64_t space_used, space_limit;      /* the bytes reserved, and how many the address space has room for */
 static uint64_t annibale_gpu_address(uint64_t size, uint32_t *refusal) {
     if (!ready) { if (refusal) *refusal = GPU_REFUSE_NOT_READY; return 0; }
+    if (size > space_limit - space_used) { if (refusal) *refusal = GPU_REFUSE_NO_RANGE; return 0; }
+    space_used += size;
     uint64_t result = next_address; next_address += size; last_base = result; return result;
 }
-static void annibale_gpu_address_free(uint64_t, uint64_t) { ++freed_addresses; }
+static void annibale_gpu_address_free(uint64_t, uint64_t size) { ++freed_addresses; space_used -= size; }
 static bool annibale_gpu_map(uint64_t address, uint64_t phys, bool) {
     /* every 4 KB of a buffer is entered at its own physical page */
     if (address == last_base) base_phys = phys;
@@ -270,6 +274,7 @@ static void reset() {
     flush_calls = 0; last_flush_ptr = nullptr; last_flush_size = 0;
     IOBufferMemoryDescriptor::next_segment_limit = UINT64_MAX;
     surface_lookup = nullptr; memset(&gGPUStat, 0, sizeof(gGPUStat));
+    space_used = 0; space_limit = UINT64_MAX; memset(gGPUClients, 0, sizeof(gGPUClients));
 }
 static AnnibaleGPUUserClient client() {
     AnnibaleGPUUserClient c{}; c.fBuffers = new gpu_buffer[GPU_BUFFERS]{}; c.fKept = new gpu_kept[GPU_KEPT]{}; return c;
@@ -774,12 +779,59 @@ static void protect_huge_from_bytecap_evict() {
     assert(only_oldest->freed && c.fKeptBytes == (228ull << 20) && gGPUStat.evict_bytecap == 1);
     c.clientClose(); c.free();
 }
+static bool listed(const AnnibaleGPUUserClient *c) {
+    return std::find(std::begin(gGPUClients), std::end(gGPUClients), c) != std::end(gGPUClients);
+}
+static void enlisted(AnnibaleGPUUserClient &c) { IOLockLock(gGPULock); c.enlist(true); IOLockUnlock(gGPULock); }
+static void reclaim_space() {
+    /* another client's kept buffer is what the space lacks: it goes back and the reservation is made */
+    reset(); gGPUKeep = 1; auto a = client(), b = client(); enlisted(a); enlisted(b);
+    auto *kb = allocate(b, GPU_KEEP_FROM); auto *km = kb->memory;
+    b.freeBuffer(kb); assert(b.fKeptBytes == GPU_KEEP_FROM && !km->freed);
+    space_limit = space_used + GPU_KEEP_FROM;
+    msm_gem_new request{2 * GPU_KEEP_FROM, 0, 0}; struct gpu_io_stat io{};
+    assert(a.gemNew(&request, nullptr, &io) == kIOReturnSuccess);
+    assert(b.fKeptBytes == 0 && km->freed && releases_in_lock == 0 && a.fBufferBytes == 2 * GPU_KEEP_FROM);
+    a.clientClose(); assert(!listed(&a) && listed(&b)); a.free(); b.clientClose(); b.free(); assert(!listed(&b));
+
+    /* a buffer given back while the GPU was busy: waited for, then the reservation is made */
+    reset(); auto c = client(), d = client(); enlisted(c); enlisted(d);
+    auto *pb = allocate(d, GPU_KEEP_FROM); auto *pm = pb->memory;
+    fence_done = false; d.freeBuffer(pb); assert(d.fLeftCount == 1);
+    space_limit = space_used + PAGE_SIZE; fence_done = true; busy_for = done_calls + 3;
+    request = {GPU_KEEP_FROM, 0, 0};
+    assert(c.gemNew(&request, nullptr, &io) == kIOReturnSuccess);
+    assert(d.fLeftCount == 0 && pm->freed && now > 0 && now < GPU_RECLAIM_WAIT_MS * NSEC_PER_MSEC && !gGPUReported);
+    c.clientClose(); c.free(); d.clientClose(); d.free();
+
+    /* the GPU does not finish in time: refused for want of room, not reported, nothing let go */
+    reset(); c = client(); d = client(); enlisted(c); enlisted(d);
+    pb = allocate(d, GPU_KEEP_FROM); pm = pb->memory;
+    fence_done = false; d.freeBuffer(pb); space_limit = space_used + PAGE_SIZE;
+    request = {GPU_KEEP_FROM, 0, 0};
+    assert(c.gemNew(&request, nullptr, &io) == kIOReturnNoSpace);
+    assert(now >= GPU_RECLAIM_WAIT_MS * NSEC_PER_MSEC && !gGPUReported && d.fLeftCount == 1 && !pm->freed);
+    assert(c.fBufferCount == 0 && freed_addresses == 0);
+    fence_done = true; c.clientClose(); c.free(); d.clientClose(); d.free();
+
+    /* a client the list has no place for still reclaims its own */
+    reset(); gGPUKeep = 1; std::vector<AnnibaleGPUUserClient> many; many.reserve(GPU_CLIENTS);
+    for (unsigned i = 0; i < GPU_CLIENTS; ++i) { many.push_back(client()); enlisted(many.back()); }
+    auto e = client(); enlisted(e); assert(!listed(&e));
+    auto *eb = allocate(e, GPU_KEEP_FROM); auto *em = eb->memory; e.freeBuffer(eb);
+    space_limit = space_used + GPU_KEEP_FROM; request = {2 * GPU_KEEP_FROM, 0, 0};
+    assert(e.gemNew(&request, nullptr, &io) == kIOReturnSuccess && em->freed);
+    e.clientClose(); e.free();
+    for (auto &m : many) { m.clientClose(); m.free(); }
+    assert(std::count(std::begin(gGPUClients), std::end(gGPUClients), nullptr) == GPU_CLIENTS);
+}
 int main() {
     healthy(); stopped(); failed_reap(); completed_reap(); failed_free(); partial_map(); segments(); kept();
     failed_surface(); surface_ownership(); full_pending(); long_pass(); failed_submit(); queue_room(); display();
     out_of_lock_teardown(); keep_evict_bounded(); surface_fail_retain_not_pooled(); full_fleft_reap_before_wait();
-    cross_slot_last_use_and_stall(); g11_long_submission_progress(); protect_huge_from_bytecap_evict(); reset();
-    printf("AnnibaleGPU production lifecycle: 38 scenarios at %llu-byte pages passed\n", (unsigned long long)PAGE_SIZE);
+    cross_slot_last_use_and_stall(); g11_long_submission_progress(); protect_huge_from_bytecap_evict(); reclaim_space();
+    reset();
+    printf("AnnibaleGPU production lifecycle: 39 scenarios at %llu-byte pages passed\n", (unsigned long long)PAGE_SIZE);
 }
 '''
 
@@ -878,6 +930,13 @@ def main():
                 ("display_stopped", source, "(annibale_gpu_ready() && gpuWait(fence, milliseconds))", "(!annibale_gpu_ready() || gpuWait(fence, milliseconds))", True),
                 ("surface_pooled_leak", memory, "b->surface == NULL && b->pooled &&", "b->surface == NULL &&", False),
                 ("reap_release_in_lock", source, "gpuGarbageFlush(&garbage);", "/* leaked or in-lock */", True),
+                ("reclaim_own_only", memory, "gGPUClients[i] : (enlisted ? NULL : this);", "NULL : this;", False),
+                ("reclaim_not_asked_again", memory, "address = reclaimSpace(size, &refusal, garbage);",
+                 "(void)reclaimSpace(size, &refusal, garbage);", False),
+                ("reclaim_no_wait", memory, "!gpuWait(pending, GPU_RECLAIM_WAIT_MS - elapsed / NSEC_PER_MSEC)", "true", False),
+                ("closed_stays_listed", memory, "IOLockLock(gGPULock);\n\t\tenlist(false);\n\t\t/* what", "IOLockLock(gGPULock);\n\t\t/* what", False),
+                ("garbage_not_flushed", memory, "ioUnlock(io, acq);\n\tgpuGarbageFlush(&garbage);\n\tif (b == NULL) {\n\t\tmemory->release();\n\t\treturn error;",
+                 "ioUnlock(io, acq);\n\tif (b == NULL) {\n\t\tmemory->release();\n\t\treturn error;", False),
             ]
             for name, original, old, new, in_source in changes:
                 assert old in original, name

@@ -168,19 +168,20 @@ rw_pipe_present(struct rwa_device *device, const unsigned char key[CC_SHA256_DIG
 
 /*
  * In-flight creation exclusion, between the prewarm replay thread and the real request path.
- * Without it a request arriving while the replay is mid-build of the same key builds the
- * pipeline a second time -- the cost the replay exists to remove, paid twice at once. Whoever
- * enters first builds; the other side of the race behaves differently by design:
+ * Whoever claims a key first builds it; the two sides treat a claim they find differently:
  *
- *   - the REQUEST thread waits in rw_pipe_inflight_enter itself, then re-reads the cache. The
- *     wait is bounded by a build already underway, which is strictly shorter than starting the
- *     same build from scratch, and the thread holds nothing the builder needs -- the exclusion
- *     is a leaf taken before any work starts, never held across the build.
- *   - the REPLAY thread skips the key: the request's own build populates the cache without it.
+ *   - the REPLAY thread waits in rw_pipe_inflight_enter for the request's build, then skips
+ *     the key: the request's own build populates the cache without it.
+ *   - the REQUEST thread never waits (rw_pipe_inflight_try_enter). The replay runs at
+ *     QOS_CLASS_UTILITY and a condition variable passes no priority to the thread it waits
+ *     for, so a render thread of backboardd or SpringBoard blocked behind one replayed build
+ *     for 3 to 10 s during boot (kernel-12377 rounds s1b to s2a), where the same pipeline built
+ *     on its own takes 0.3 to 4 ms. The request builds its own copy instead, at its own
+ *     priority; rw_pipe_keep keeps the copy that arrives first and the other is destroyed when
+ *     its last owner releases it.
  *
- * A builder whose build fails leaves the key anyway; a waiter that then finds the cache still
- * empty builds without re-entering the protocol, so a pipeline that always refuses cannot loop
- * a request thread forever.
+ * A builder whose build fails leaves the key anyway; a replay that then finds the cache still
+ * empty moves on to the next record.
  */
 struct rw_pipe_inflight {
 	unsigned char key[CC_SHA256_DIGEST_LENGTH];
@@ -232,6 +233,32 @@ rw_pipe_inflight_enter(struct rwa_device *device, const unsigned char key[CC_SHA
 	}
 	pthread_mutex_unlock(&rw_inflight_lock);
 	return false;
+}
+
+/* The request side: claims the key when nobody is building it and returns at once either way.
+ * False means another thread holds the key (or the claim could not be allocated); the caller
+ * builds without a claim and must not call rw_pipe_inflight_leave. */
+static bool
+rw_pipe_inflight_try_enter(struct rwa_device *device, const unsigned char key[CC_SHA256_DIGEST_LENGTH])
+{
+	struct rw_pipe_inflight *e;
+	bool claimed = false;
+
+	pthread_mutex_lock(&rw_inflight_lock);
+	for (e = rw_inflights; e != NULL; e = e->next) {
+		if (e->device == device && memcmp(e->key, key, CC_SHA256_DIGEST_LENGTH) == 0) {
+			break;
+		}
+	}
+	if (e == NULL && (e = calloc(1, sizeof(*e))) != NULL) {
+		memcpy(e->key, key, CC_SHA256_DIGEST_LENGTH);
+		e->device = device;
+		e->next = rw_inflights;
+		rw_inflights = e;
+		claimed = true;
+	}
+	pthread_mutex_unlock(&rw_inflight_lock);
+	return claimed;
 }
 
 static void

@@ -825,7 +825,10 @@ class AnnibaleGPUUserClient : public IOUserClient
 
 	struct gpu_buffer * buffer(uint32_t handle);
 	uint32_t lastUse(uint32_t handle);
-	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle, IOReturn * error);
+	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle, IOReturn * error,
+	    struct gpu_garbage * garbage = NULL);
+	uint64_t reclaimSpace(uint64_t size, uint32_t * refusal, struct gpu_garbage * garbage);
+	void enlist(bool in);
 	void freeBuffer(struct gpu_buffer * b, struct gpu_garbage * garbage = NULL);
 	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags, struct gpu_garbage * garbage = NULL);
 	bool dropKept(struct gpu_kept * k, struct gpu_garbage * garbage = NULL);
@@ -890,6 +893,9 @@ AnnibaleGPUUserClient::start(IOService * provider)
 		fBuffers = NULL;
 		return false;
 	}
+	IOLockLock(gGPULock);
+	enlist(true);
+	IOLockUnlock(gGPULock);
 	return true;
 }
 

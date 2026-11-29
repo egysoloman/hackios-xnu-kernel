@@ -494,7 +494,8 @@ def main():
         #define IONewZero(type,n) new type[n]{}
         #define IODelete(p,type,n) delete[] (p)
         struct IOUserClient:IOService{};
-        struct AnnibaleGPUUserClient:IOUserClient{uint32_t fClientType=0;gpu_buffer *fBuffers=nullptr;gpu_kept *fKept=nullptr;bool start(IOService*) override;};
+        struct AnnibaleGPUUserClient:IOUserClient{uint32_t fClientType=0;gpu_buffer *fBuffers=nullptr;gpu_kept *fKept=nullptr;unsigned enlisted=0;
+        void enlist(bool in){assert(in && gGPULock->depth==1);++enlisted;} bool start(IOService*) override;};
         '''+function(source,"AnnibaleGPUUserClient::start")+'''
         static int entry(unsigned selector){'''+ready_block+'''return kIOReturnSuccess;}
         static int parameter(){int ret=kIOReturnSuccess;struct{struct{uint32_t param;uint64_t value;}param;}r{};
@@ -502,7 +503,8 @@ def main():
         int main(){AnnibaleGPUUserClient c;IOService provider;
         assert(!c.start(&provider) && entry(kAnnibaleShow)==kIOReturnSuccess && entry(0)==kIOReturnNotReady);
         gGPULock=IOLockAlloc();assert(!c.start(&provider) && entry(0)==kIOReturnNotReady);
-        backend_ready=true;assert(c.start(&provider) && entry(0)==kIOReturnSuccess && parameter()==kIOReturnSuccess);
+        assert(c.enlisted==0);
+        backend_ready=true;assert(c.start(&provider) && c.enlisted==1 && entry(0)==kIOReturnSuccess && parameter()==kIOReturnSuccess);
         assert(!gGPULock->depth);delete[] c.fBuffers;c.fBuffers=nullptr;delete[] c.fKept;c.fKept=nullptr;
         gGPUReported=true;assert(!c.start(&provider) && entry(0)==kIOReturnNotReady);
         gGPUReported=false;backend_ready=false;assert(parameter()==kIOReturnBadArgument);

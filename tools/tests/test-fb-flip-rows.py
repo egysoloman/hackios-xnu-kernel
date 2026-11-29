@@ -639,6 +639,7 @@ static uint64_t kvtophys(vm_offset_t va) {
 }
 static void adreno8_to_memory(vm_offset_t va, size_t sz) { (void)va; (void)sz; }
 static uint64_t mach_absolute_time(void) { return 1000000ULL; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static int proc_selfpid(void) { return 38; }
 static uint64_t adreno8_space_attributes(uint32_t prot) { return (uint64_t)prot << 6; }
 
@@ -735,7 +736,7 @@ def run_iova_case(priv_text: str, smmu_text: str, bo_text: str) -> subprocess.Co
 
     m0 = smmu_text.index("static struct adreno8_space_table *\nadreno8_space_table(")
     m1 = smmu_text.index("/* What publishing has cost", m0)
-    m2 = smmu_text.index("bool\nadreno8_space_find_range(", m1)
+    m2 = smmu_text.index("static uint64_t\nadreno8_space_next_free(", m1)
     m3 = smmu_text.index("bool\nadreno8_space_map_region(", m2)
     smmu_funcs = smmu_text[m0:m1] + "\n" + smmu_text[m2:m3]
 
