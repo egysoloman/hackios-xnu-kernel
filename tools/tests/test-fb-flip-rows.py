@@ -8,6 +8,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 SCALE_H = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferScale.h"
+ISLAND_H = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferIsland.h"
 DPU_SCALE_INC = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferDpuScale.inc"
 ROWS_INC = ROOT / "xnu/files/iokit/Kernel/MiniFramebufferRows.inc"
 FB_CPP = ROOT / "xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp"
@@ -32,6 +33,7 @@ FB_HARNESS = r"""
 #include <thread>
 #include <vector>
 #include "MiniFramebufferScale.h"
+#include "MiniFramebufferIsland.h"
 
 #define FOURCC(a, b, c, d) (((uint32_t)(uint8_t)(a) << 24) | ((uint32_t)(uint8_t)(b) << 16) | \
     ((uint32_t)(uint8_t)(c) << 8) | (uint32_t)(uint8_t)(d))
@@ -153,7 +155,12 @@ public:
     struct RowJob *fHelperJob = NULL;
     uint64_t fHelperGeneration = 0;
     uint32_t *fHelperBlend[7] = { NULL };
+    struct fb_island_mask fIsland = {}, fIslandCopy = {};
+    bool fIslandFresh = false;
 
+    void islandMask(struct fb_island_mask *m, uint32_t gw, uint32_t gh);
+    bool islandCovers(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
+    void islandPanel(void);
     void drawLayer(MiniIOSurface *s, const int32_t *src, const int32_t *dst);
     bool drawDpuScaled(MiniIOSurface *s, int32_t sx, int32_t sy, int32_t sw, int32_t sh,
                        int32_t px0, int32_t py0, int32_t px1, int32_t py1);
@@ -767,6 +774,7 @@ def run_fb_case(rows_text: str, draw_text: str, dpu_copy_text: str) -> subproces
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp)
         (td / "MiniFramebufferScale.h").write_text(SCALE_H.read_text())
+        (td / "MiniFramebufferIsland.h").write_text(ISLAND_H.read_text())
         code = (
             FB_HARNESS.replace("__DPU_COPY_ROWS__", dpu_copy_text)
             .replace("__ROWS_INC__", rows_text)

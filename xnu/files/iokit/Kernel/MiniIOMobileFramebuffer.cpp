@@ -36,6 +36,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include "MiniIOSurface.h"
 #include "MiniFramebufferScale.h"
 #include "MiniFramebufferSwap.h"
+#include "MiniFramebufferIsland.h"
 
 static inline uint64_t
 micros(uint64_t absolute)
@@ -356,6 +357,11 @@ public:
 	uint32_t        fStatSettled;           /* frames drawn again filtered, and how long that took together */
 	uint64_t        fStatSettleTime;
 	uint64_t        fZeroSwapSilentUntil;   /* show(): a zero-swap line was written, nothing more of it until then */
+	struct fb_island_mask fIsland, fIslandCopy;     /* the resting island on the panel; on the copy fb_dpu_scale scales */
+	bool            fIslandFresh;           /* the island's rows drawn this frame by other than drawRows(), not black yet */
+	void islandMask(struct fb_island_mask * m, uint32_t gw, uint32_t gh);
+	bool islandCovers(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
+	void islandPanel(void);
 
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	/* CoreBrightness's IOMFBBrightnessLevel goes to the backlight; anything else is refused, as without this */
@@ -523,6 +529,9 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	fColumn = IONewZero(uint32_t, fPanelWidth);
 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
+	islandMask(&fIsland, fPanelWidth, fPanelHeight);
+	IOLog("MiniIOMobileFramebuffer: resting island black on the panel at %d,%d, %dx%d\n", fIsland.x0, fIsland.y0, fIsland.w,
+	    fIsland.h);
 	fDiff = gDiff != 0;
 	fDiffLeft = fDiffTop = ~0u;
 	fStatRowsFrom = fStatRowsTo = -1;
@@ -656,6 +665,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		fStatUnchanged++;
 		return;
 	}
+	fIslandFresh = fIslandFresh || (!fSingleLayer && islandCovers(cx0, py0, cx1, py1));
 	if (fSingleLayer && (cx0 > 0 || py0 > 0 || cx1 < (int32_t) fPanelWidth || py1 < (int32_t) fPanelHeight)) {
 		int32_t cy0 = py0 < 0 ? 0 : py0;
 		int32_t cy1 = (uint32_t) py1 > fPanelHeight ? (int32_t) fPanelHeight : py1;

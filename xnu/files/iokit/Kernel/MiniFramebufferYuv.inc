@@ -343,8 +343,10 @@ IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const 
 		for (uint32_t y = 0; y < fPanelHeight; y++) {
 			bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4u);
 		}
+		fIslandFresh = true;
 	}
 	if (fbDrawYuv420Rect(fBase, fPanelWidth, fPanelHeight, fRowBytes, &view, sx, sy, sw, sh, px0, py0, px1, py1)) {
+		fIslandFresh = fIslandFresh || (clearBg && islandCovers(px0, py0, px1, py1));
 		flip_whole();
 		fAllChangedSeq = ++fRowSeq;
 		fBufferSeq[flip.ready ? (flip.shown ^ 1) : 0] = fRowSeq;
@@ -392,6 +394,8 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 	uint32_t layers = 0;
 	bool hasUnderlay = false;
 	static bool loggedPlanar = false;
+
+	fIslandFresh = false;
 
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
@@ -470,6 +474,9 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 				*recordedOut = s;
 			}
 		}
+	}
+	if (fIslandFresh) {
+		islandPanel();
 	}
 }
 

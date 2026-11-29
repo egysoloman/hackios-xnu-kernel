@@ -80,6 +80,9 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			} else {
 				memcpy(to + px0, pixels + (size_t) (sy + r) * stride + (size_t) sx * 4, (size_t) sw * 4);
 			}
+			if (fSingleLayer) {
+				fb_island_row(&fIsland, y, to, false);
+			}
 			continue;
 		}
 		if (filter && !is_l10r) {
@@ -140,7 +143,65 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				to[x] = from[fColumn[x]];
 			}
 		}
+		/* the frame is this one layer: the row is final, and black in the island (several: islandPanel()) */
+		if (fSingleLayer) {
+			fb_island_row(&fIsland, y, to, false);
+		}
 	}
+}
+
+/*
+ * The resting island (MiniFramebufferIsland.h) made for a grid of gw x gh over the display, once a
+ * geometry: fIsland at start() for the panel, fIslandCopy for the copy that fb_dpu_scale=1 gives the
+ * display controller to scale. No island on this display, or no memory: an empty mask (h = 0).
+ */
+void
+IOMobileFramebuffer::islandMask(struct fb_island_mask * m, uint32_t gw, uint32_t gh)
+{
+	struct fb_island_shape shape;
+	int32_t x0, y0, w, h;
+
+	if (m->gw == gw && m->gh == gh) {
+		return;
+	}
+	if (m->cover != NULL) {
+		uint64_t * store = (uint64_t *) (void *) m->cover;
+
+		IODelete(store, uint64_t, (fb_island_bytes(m->w, m->h) + 7) / 8);
+	}
+	bzero(m, sizeof(*m));
+	m->gw = gw;
+	m->gh = gh;
+	if (!fb_island_shape_for_display(fWidth, fHeight, &shape) || !fb_island_box(&shape, fWidth, fHeight, gw, gh, &x0, &y0, &w, &h)) {
+		return;
+	}
+	uint64_t * store = IONew(uint64_t, (fb_island_bytes(w, h) + 7) / 8);
+
+	if (store != NULL) {
+		fb_island_build(m, &shape, fWidth, fHeight, gw, gh, x0, y0, w, h, (uint8_t *) (void *) store);
+	}
+}
+
+/* A panel rectangle that holds the whole island: drawn there, the island's rows are new this frame. */
+bool
+IOMobileFramebuffer::islandCovers(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
+{
+	return fIsland.h != 0 && x0 <= fIsland.x0 && x1 >= fIsland.x0 + fIsland.w && y0 <= fIsland.y0 &&
+	       y1 >= fIsland.y0 + fIsland.h;
+}
+
+/*
+ * The island onto the frame in the panel's buffer, all of it, after a frame of several layers (or a
+ * YUV one) whose bottom layer drew all its rows (fIslandFresh): drawRows() leaves such frames alone,
+ * the layers above still to come.
+ */
+void
+IOMobileFramebuffer::islandPanel(void)
+{
+	for (int32_t y = fIsland.y0; y < fIsland.y0 + fIsland.h; y++) {
+		fb_island_row(&fIsland, y, (uint32_t *) (void *) (fBase + (size_t) y * fRowBytes), false);
+	}
+	fIslandFresh = false;
 }
 
 /* A helper of the scaling (fb_threads): waits for rows to do, does them, says so. */
@@ -477,6 +538,12 @@ IOMobileFramebuffer::drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, in
 	} else {
 		dpu_scale_copy_rows(fBase, s->pixels(), s->info.bytesPerRow, copyStride,
 		    sx, sy, 0, sh, wholeSurf);
+	}
+	/* the copy is the whole display (flip_dpu_scale_prepare): the island on it, scaled with it */
+	islandMask(&fIslandCopy, (uint32_t) sw, (uint32_t) sh);
+	for (int32_t y = fIslandCopy.y0; y < fIslandCopy.y0 + fIslandCopy.h; y++) {
+		fb_island_row(&fIslandCopy, y, (uint32_t *) (void *) (fBase + (size_t) y * copyStride),
+		    s->info.pixelFormat == FOURCC('l', '1', '0', 'r'));
 	}
 	flip_dpu_scale_finish();
 	return true;
