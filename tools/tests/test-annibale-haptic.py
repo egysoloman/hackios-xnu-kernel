@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Host ASan+UBSan tests of the K90 motor's FIFO stream (annibale_haptic.c, hv_haptic=4).
+"""Host ASan+UBSan tests of the K90 motor's drive for iOS (annibale_haptic.c, hv_haptic=4).
 
-The stream arithmetic (annibale_haptic_stream.inc: decimation, lookahead, strength curve, bounds) is
-compiled as it is; the register sequences of annibale_haptic.c (configure, fifo_start/feed/stop,
-fault_free) are taken out of the driver and run against a model of the haptics block's registers
-and FIFO. No device is touched.
+The stream arithmetic (annibale_haptic_stream.inc: iOS's waveform as one amplitude a motor period,
+its steepest step weighed against f0, bounds) is compiled as it is; the register sequences of annibale_haptic.c
+(configure, direct_start/stop, fault_free) are taken out of the driver and run against a model of
+the haptics block's registers. No device is touched.
 """
 from pathlib import Path
 import re
@@ -26,8 +26,8 @@ def extract_function(source, name):
     return source[match.start():pos] + "\n"
 
 
-FUNCTIONS = ["hap_read", "hap_put", "boost_enable", "module_enable", "clear_faults", "configure",
-             "fifo_level", "fifo_feed", "fifo_start", "fifo_stop", "fault_free"]
+FUNCTIONS = ["hap_read", "hap_put", "set_period", "boost_enable", "module_enable", "clear_faults", "configure",
+             "direct_start", "direct_stop", "fault_free"]
 
 HARNESS = r'''
 #include <assert.h>
@@ -44,14 +44,10 @@ HARNESS = r'''
 
 /* ---- the kernel around the driver's functions --------------------------------------------- */
 static int level = 4;
-static uint32_t fifo_vmax_mv = WF_VMAX_MV;
+static uint32_t vmax_ios_mv = WF_VMAX_MV;
 static bool configured, playing, broken, written;
 static struct { uint16_t ppid, apid; bool found, ours; uintptr_t channel; } pbuf[3] = {
     { HAP_DRIVER, 648, true, true, 1 }, { HAP_PATTERN, 649, true, true, 1 }, { HAP_BOOST, 650, true, true, 1 } };
-static struct haptic_stream stream;
-static int stream_lock, spin_held;
-static void lck_spin_lock(int *l) { (void)l; assert(spin_held == 0); spin_held++; }
-static void lck_spin_unlock(int *l) { (void)l; assert(spin_held == 1); spin_held--; }
 static char said[512];
 static int say(const char *format, ...) {
     va_list list;
@@ -62,44 +58,28 @@ static int say(const char *format, ...) {
 }
 static void wait_ms(uint32_t ms) { (void)ms; }
 static void spin_us(uint32_t us) { (void)us; }
-static uint64_t fake_now = 1000000;
-static uint64_t now_us(void) { return fake_now; }
-RUN_STRUCT
 
-/* ---- the haptics block: registers, the FIFO, and a log of every write ------------------------ */
+/* ---- the haptics block: registers and a log of every write --------------------------------- */
 static uint8_t regs[0x10000];
-static int8_t fifo[16384];
-static uint32_t fifo_len, fifo_played;
 static uint8_t sticky_fault;                    /* fault bits FAULT_CLR does not clear */
 static struct { uint16_t addr; uint8_t count, bytes[8]; } log_[4096];
 static unsigned logged;
 
 static const char *spmi_write16(uint16_t ppid, uint16_t addr, const uint8_t *bytes, uint32_t count) {
-    assert(spin_held == 0 && count >= 1 && count <= EXT_WRITEL_MAX);
-    assert((ppid == HAP_DRIVER && addr >> 8 == 0xf0) || (ppid == HAP_PATTERN && addr >> 8 == 0xf1) ||
-           (ppid == HAP_BOOST && addr >> 8 == 0xf2) || (addr >> 8 == 0));
+    assert(count >= 1 && count <= 8);
     if (addr >> 8 == 0) {
         addr |= ppid == HAP_DRIVER ? 0xf000 : ppid == HAP_PATTERN ? 0xf100 : 0xf200;   /* callers that pass reg & 0xff */
     }
+    assert((ppid == HAP_DRIVER && addr >> 8 == 0xf0) || (ppid == HAP_PATTERN && addr >> 8 == 0xf1) ||
+           (ppid == HAP_BOOST && addr >> 8 == 0xf2));
     assert(logged < sizeof(log_) / sizeof(log_[0]));
     log_[logged].addr = addr;
     log_[logged].count = (uint8_t)count;
     memcpy(log_[logged].bytes, bytes, count);
     logged++;
-    if (addr == HAP_PTN_FIFO_DIN) {
-        assert(count == HAP_FIFO_DIN_NUM);
-        for (uint32_t i = 0; i < count; i++) {
-            assert(fifo_len - fifo_played < HAP_FIFO_BYTES);
-            fifo[fifo_len++ % sizeof(fifo)] = (int8_t)bytes[i];
-        }
-        return NULL;
-    }
     if (addr == HAP_CFG_FAULT_CLR) {
         regs[HAP_CFG_FAULT_STATUS] &= (uint8_t)(~bytes[0] | sticky_fault);
         return NULL;
-    }
-    if (addr == HAP_PTN_MEM_OP_ACCESS && (bytes[0] & HAP_MEM_FLUSH_RELOAD)) {
-        fifo_len = fifo_played = 0;
     }
     for (uint32_t i = 0; i < count; i++) {
         regs[addr + i] = bytes[i];
@@ -109,22 +89,8 @@ static const char *spmi_write16(uint16_t ppid, uint16_t addr, const uint8_t *byt
 
 static const char *spmi_read16(uint16_t ppid, uint16_t addr, uint8_t *bytes, uint32_t count) {
     (void)ppid;
-    assert(spin_held == 0);
-    if (addr == HAP_CFG_STATUS_DATA) {
-        uint32_t fill = fifo_len - fifo_played;
-        assert(count == 2 && regs[HAP_CFG_MOD_STATUS_SEL] == HAP_STATUS_FIFO_SEL &&
-               regs[HAP_CFG_MOD_STATUS_XT] == HAP_STATUS_FIFO_XT);
-        bytes[0] = (uint8_t)(((fill >> 8) & HAP_FIFO_FILL_MSB_MASK) | (fill == 0 ? HAP_FIFO_EMPTY_FLAG : 0));
-        bytes[1] = (uint8_t)fill;
-        return NULL;
-    }
     memcpy(bytes, &regs[addr], count);
     return NULL;
-}
-
-static void play(uint32_t samples) {
-    assert(regs[HAP_CFG_SPMI_PLAY] & HAP_PLAY);
-    fifo_played += samples < fifo_len - fifo_played ? samples : fifo_len - fifo_played;
 }
 
 static unsigned last_write_to(uint16_t addr) {
@@ -135,7 +101,9 @@ static unsigned last_write_to(uint16_t addr) {
 DRIVER_FUNCTIONS
 
 /* ---- the stream's arithmetic -------------------------------------------------------------- */
-static int16_t pcm[48000 * 2];
+static int16_t pcm[48000 * 3];
+static uint16_t periods[STREAM_RING];          /* the drive period of each amplitude take_all() took */
+static struct haptic_stream stream;
 
 static uint32_t sine(int16_t *out, uint32_t count, double hz, double amplitude, uint32_t phase) {
     for (uint32_t i = 0; i < count; i++) {
@@ -144,8 +112,39 @@ static uint32_t sine(int16_t *out, uint32_t count, double hz, double amplitude, 
     return count;
 }
 
-static uint32_t take_all(int8_t *out, uint32_t most) {
-    return stream_take(&stream, out, most);
+static uint32_t take_all(uint8_t *out) {
+    return stream_take(&stream, out, periods, STREAM_RING);
+}
+
+static bool on_resonance(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) if (periods[i] != LRA_PERIOD_US) return false;
+    return true;
+}
+
+static uint32_t max_of(const uint8_t *out, uint32_t n) {
+    uint32_t top = 0;
+    for (uint32_t i = 0; i < n; i++) top = out[i] > top ? out[i] : top;
+    return top;
+}
+
+static uint32_t carrier_hz(void) {
+    return (stream.told.crossings + stream.told.bursts) * 48000 / (2 * stream.told.voiced);
+}
+
+/* a burst as iOS renders one: 5 ms of silence, `cycles' of a sine from phase 0 (ending at a zero), 30 ms of silence */
+static uint32_t burst(uint8_t *out, double amplitude, double hz, double cycles) {
+    uint32_t n = (uint32_t)ceil(48000 * cycles / hz);
+
+    stream_init(&stream, WF_VMAX_MV);
+    memset(pcm, 0, sizeof(pcm));
+    sine(pcm + 240, n, hz, amplitude, 0);
+    stream_push_pcm(&stream, pcm, 240 + n + 1440);
+    assert(!stream.burst && stream.told.bursts == 1);
+    return take_all(out);
+}
+
+static uint32_t tap(uint8_t *out, double amplitude, double hz) {
+    return burst(out, amplitude, hz, 1.5);
 }
 
 static void test_silence(void) {
@@ -157,284 +156,277 @@ static void test_silence(void) {
 }
 
 static void test_tap(void) {
-    int8_t out[STREAM_RING];
-    uint32_t n, lead = 240, length = 960;      /* 5 ms of silence, 20 ms at 174 Hz */
+    uint8_t out[STREAM_RING];
+    uint32_t n = tap(out, 24330 / 32768.0, 160);   /* the home screen's long press, run kernel-12377-s2h */
+
+    /* 9.4 ms from its first sample: two periods of the motor, then the silent one ends it */
+    assert(n == 2 && stream.told.periods == 2 && on_resonance(n));
+    assert(out[0] == 175 && out[1] == 175);    /* 0.742 * 160 / 173.7 = 0.684 of 255, as version 4 */
+    assert(carrier_hz() >= 150 && carrier_hz() <= 170);
+    assert(tap(out, 0.5, 246) == 2 && on_resonance(2));    /* the carrier is given up */
+}
+
+/*
+ * The three events of run kernel-12377-s2j, as their log lines read (peak, ~carrier, periods): the
+ * app switcher's swipe 12590 at 56 Hz over 4 periods, one cycle; a long press 24355 at 161 Hz over 2,
+ * a cycle and a half; a settings switch 20154 at 62 Hz over 2, one half-cycle lobe (no crossing).
+ * On an iPhone the swipe is the lightest and the long press the strongest.
+ */
+static void test_s2j_events(void) {
+    static const struct { double peak, hz, cycles; uint32_t periods, v4; } events[3] = {
+        { 12590, 56, 1.0, 4, 32 },              /* 0.384 * 56 / 173.7 = 0.124 of 255 */
+        { 20154, 62, 0.5, 2, 56 },              /* 0.615 * 62 / 173.7 = 0.220 */
+        { 24355, 161, 1.5, 2, 176 },            /* 0.743 * 161 / 173.7 = 0.689 */
+    };
+    uint8_t out[STREAM_RING];
+    uint32_t top[3], mv[3];
+
+    for (int e = 0; e < 3; e++) {
+        uint32_t n = burst(out, events[e].peak / 32767, events[e].hz, events[e].cycles);
+
+        assert(n == events[e].periods);
+        assert(stream.told.peak_in + 8 >= events[e].peak && stream.told.peak_in <= events[e].peak + 8);
+        assert(carrier_hz() + 3 >= events[e].hz && carrier_hz() <= events[e].hz + 3);
+        top[e] = max_of(out, n);
+        mv[e] = top[e] * WF_VMAX_MV / HAP_AMP_FULL;
+        assert(top[e] == stream.told.peak_out && stream.told.strength * HAP_AMP_FULL / 32768 <= top[e]);
+        printf("s2j event %.0f/32768 at %.0f Hz: strength %u/32768 -> %u/255 (%u mV) over %u periods\n",
+               events[e].peak, events[e].hz, stream.told.strength, top[e], mv[e], n);
+        for (uint32_t i = 0; i < n; i++) assert(out[i] == events[e].v4);   /* as version 4 played them, s2k */
+        assert(on_resonance(n) && stream.told.drive_us == LRA_PERIOD_US);
+    }
+    assert(top[2] > top[1] && top[1] > top[0]);    /* long press > switch > swipe */
+    assert(mv[0] <= 600);
+}
+
+/* the strength stays under the burst's largest sample: above f0, and at a jump from silence */
+static void test_bounds(void) {
+    uint8_t out[STREAM_RING];
+    uint32_t n;
+
+    n = tap(out, 0.5, 246);                    /* 0.5 * 246 / 173.7 = 0.71 without the bound */
+    assert(n == 2 && out[0] >= 126 && out[0] <= 128 && out[1] <= out[0]);
+    stream_init(&stream, WF_VMAX_MV);
+    memset(pcm, 0, sizeof(pcm));
+    /* the swipe from its crest on (a jump from silence) to its end: the jump reads as 12590 of 32768, no more, and
+     * so does the next period, which holds no crossing and takes the jump's step */
+    n = (uint32_t)ceil(48000 / 56.0) - 48000 / 4 / 56;
+    sine(pcm + 240, n, 56, 12590 / 32767.0, 48000 / 4 / 56);
+    stream_push_pcm(&stream, pcm, 240 + n + 1440);
+    n = take_all(out);
+    assert(n == 3 && out[0] >= 96 && out[0] <= 98 && out[1] <= out[0] && out[2] >= 28 && out[2] <= 34);
+}
+
+/*
+ * A continuous vibration: six periods on the resonance at amplitude * hz / f0, then at the carrier
+ * (under LRA_F0_MIN_HZ, at most DRIVE_MAX_US) at amplitude * hz / the drive's frequency, all under
+ * vmax-mv; at 56 Hz a third of the periods hold no zero crossing and take the step of the period before.
+ */
+static void test_continuous(double hz, double amplitude) {
+    uint8_t out[STREAM_RING];
+    uint32_t n, drive_us = hz >= LRA_F0_MIN_HZ ? LRA_PERIOD_US : (uint32_t)fmin(1e6 / hz, DRIVE_MAX_US) / 5 * 5;
+
+    stream_init(&stream, WF_VMAX_MV);
+    sine(pcm, 48000 * 3 / 10, hz, amplitude, 0);
+    stream_push_pcm(&stream, pcm, 48000 * 3 / 10);
+    n = take_all(out);
+    assert(n >= 50 && stream.burst);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t us = i < STREAM_TRANSIENT ? LRA_PERIOD_US : drive_us;
+        double want = amplitude * hz / (us == LRA_PERIOD_US ? VIB_CAL_F0_DECIDHZ / 10.0 : 1e6 / us) * 255;
+
+        assert(want < (us == LRA_PERIOD_US ? stream.hold : stream.hold_off) && fabs(out[i] - want) <= 0.03 * want + 0.5);
+        assert(periods[i] + TLRA_STEP_US > us && periods[i] <= us);    /* the measured carrier, to a step */
+    }
+}
+
+/*
+ * iOS's charger vibration (runs s2k, s2n): 384 ms at 134 Hz, 22937 of 32768. Six periods on the
+ * resonance as versions 4 and 5 played them, then the carrier, held under wf-vmax-mv only. Versions 4
+ * and 5 held the rest to vmax-mv: 92/255, at 175 and at the carrier; s2n: too weak.
+ */
+static void test_long_low(void) {
+    uint8_t out[STREAM_RING];
+    uint32_t n = burst(out, 0.7, 134, 134 * 0.384);
+
+    assert(n >= 66 && n <= 68 && stream.told.peak_in >= 22930 && stream.told.peak_in <= 22940);
+    for (uint32_t i = 0; i < STREAM_TRANSIENT; i++) assert(out[i] == 138 && periods[i] == LRA_PERIOD_US);
+    for (uint32_t i = STREAM_TRANSIENT; i < n; i++) {
+        assert(out[i] >= 176 && out[i] <= 180 && out[i] <= stream.hold_off && periods[i] == periods[STREAM_TRANSIENT]);
+        assert(1000000 / periods[i] >= 133 && 1000000 / periods[i] <= 135 && periods[i] % TLRA_STEP_US == 0);
+    }
+    assert(stream.told.limited == 0 && stream.told.drive_us == periods[STREAM_TRANSIENT]);
+
+    /* with haptic_vmax_mv over wf-vmax-mv, the carrier's part still stops at wf-vmax-mv */
+    stream_init(&stream, CUSTOM_VMAX_MV);
+    memset(pcm, 0, sizeof(pcm));
+    sine(pcm + 240, 48000 * 384 / 1000, 134, 0.7, 0);
+    stream_push_pcm(&stream, pcm, 240 + 48000 * 384 / 1000 + 1440);
+    uint8_t high[STREAM_RING];
+    uint32_t m = take_all(high);
+    assert(m == n && stream.hold_off * CUSTOM_VMAX_MV / HAP_AMP_FULL <= WF_VMAX_MV && stream.told.limited == m - STREAM_TRANSIENT);
+    for (uint32_t i = STREAM_TRANSIENT; i < m; i++) assert(high[i] == stream.hold_off && periods[i] > LRA_PERIOD_US);
+    printf("charger vibration, after six periods: version 4 92/255 (1298 mV) at 175 Hz, version 5 92/255 (1298 mV) at "
+           "%u Hz, now %u/255 (%u mV) at %u Hz\n", 1000000 / periods[m - 1], out[n - 1], out[n - 1] * WF_VMAX_MV / HAP_AMP_FULL,
+           1000000 / periods[m - 1]);
+}
+
+/* the same with the intensity curve of iOS's ConnectedToPower.ahap (Generic/Haptics/Patterns) at 129 Hz, as s2n measured */
+static void test_charger_curve(void) {
+    static const double at[] = { 0, 0.05, 0.1, 0.12, 0.13, 0.15, 0.16, 0.19, 0.25, 0.4 };
+    static const double level[] = { 0, 0.316228, 0.774597, 1, 1, 0.707107, 0.632456, 0.5, 0.316228, 0 };
+    uint8_t out[STREAM_RING];
+    uint32_t n, over = 0, top = 0;
 
     stream_init(&stream, WF_VMAX_MV);
     memset(pcm, 0, sizeof(pcm));
-    sine(pcm + lead, length, 174, 0.8, 0);
-    stream_push_pcm(&stream, pcm, lead + length + 48000 / 10);
-    assert(!stream.burst && stream.told.bursts == 1);
-    n = take_all(out, sizeof(out));
-    /* the leading silence dropped, the burst and its STREAM_GAP_US of silence queued */
-    assert(n >= length / 6 + STREAM_SAMPLES(STREAM_GAP_US) - 2 && n <= length / 6 + STREAM_SAMPLES(STREAM_GAP_US) + 2);
-    assert(out[0] != 0);
-    for (uint32_t i = n - STREAM_SAMPLES(STREAM_GAP_US) + 2; i < n; i++) assert(out[i] == 0);
-    /* 0.8 of full scale on the strength curve: 0.8^0.4428 = 0.906 of 127 */
-    assert(stream.told.peak_out >= 113 && stream.told.peak_out <= 117);
-    /* a burst of k half cycles has k - 1 crossings inside it: tell() counts one more a burst */
-    uint32_t hz = (stream.told.crossings + stream.told.bursts) * STREAM_RATE_HZ / (2 * stream.told.voiced);
-    assert(hz >= 160 && hz <= 185);
-    assert(stream.told.limited == 0);
+    for (uint32_t i = 0; i < 48000 * 4 / 10; i++) {
+        double t = i / 48000.0, k = 0;
+
+        for (int j = 0; j < 9; j++) {
+            if (t <= at[j + 1]) {
+                k = level[j] + (level[j + 1] - level[j]) * (t - at[j]) / (at[j + 1] - at[j]);
+                break;
+            }
+        }
+        pcm[240 + i] = (int16_t)lrint(0.7 * k * 32767 * sin(2 * M_PI * 129 * i / 48000));
+    }
+    stream_push_pcm(&stream, pcm, 240 + 48000 * 4 / 10 + 2000);
+    n = take_all(out);
+    for (uint32_t i = STREAM_TRANSIENT; i < n; i++) {
+        over += out[i] > 92;                    /* what versions 4 and 5 held down (s2n: 24) */
+        top = out[i] > top ? out[i] : top;
+        assert(1000000 / periods[i] >= 128 && 1000000 / periods[i] <= 131);
+    }
+    assert(n >= 67 && n <= 70 && over >= 15 && over <= 30 && top >= 170 && top <= 180 && stream.told.limited == 0);
+    printf("charger curve: %u periods, %u of them over 92/255 (held down before), top %u/255 (%u mV) at %u Hz\n", n, over, top,
+           top * WF_VMAX_MV / HAP_AMP_FULL, 1000000 / periods[n - 1]);
 }
 
 static void test_limiter(uint32_t full_scale_mv) {
-    int8_t out[STREAM_RING];
-    uint32_t n, transient = STREAM_SAMPLES(TRANSIENT_US), hold = 127 * VMAX_MV / full_scale_mv;
-    int peak_early = 0, peak_late = 0;
+    uint8_t out[STREAM_RING];
+    uint32_t n, hold = HAP_AMP_FULL * VMAX_MV / full_scale_mv;
 
     stream_init(&stream, full_scale_mv);
-    sine(pcm, 48000 / 4, 174, 1.0, 0);         /* 250 ms at full scale */
+    sine(pcm, 48000 / 4, 174, 1.0, 0);
     stream_push_pcm(&stream, pcm, 48000 / 4);
-    stream_end(&stream);
-    n = take_all(out, sizeof(out));
-    assert(n == 2000);
-    for (uint32_t i = 0; i < n; i++) {
-        int v = out[i] < 0 ? -out[i] : out[i];
-        if (i < transient) peak_early = v > peak_early ? v : peak_early;
-        else peak_late = v > peak_late ? v : peak_late;
-    }
-    assert(peak_early >= 126);                  /* the transient window plays at the FIFO's VMAX */
-    assert(peak_late <= (int)hold);             /* after it, never over vmax-mv */
-    assert(peak_late * full_scale_mv / 127 <= VMAX_MV);
-    assert(peak_late >= (int)hold - 2);         /* held down, not cut off */
-    assert((stream.told.limited > 0) == (full_scale_mv > VMAX_MV) && stream.told.dropped == 0);
+    n = take_all(out);
+    for (uint32_t i = 0; i < STREAM_TRANSIENT; i++) assert(out[i] == 255);
+    for (uint32_t i = STREAM_TRANSIENT; i < n; i++) assert(out[i] == hold);
+    assert(hold * full_scale_mv / HAP_AMP_FULL <= VMAX_MV && on_resonance(n));    /* 174 Hz: the resonance's own */
+    assert((stream.told.limited > 0) == (full_scale_mv > VMAX_MV));
 }
 
+/* a period, and the step between two samples, carry over writes */
 static void test_chunks(void) {
-    int8_t whole[STREAM_RING], pieces[STREAM_RING];
-    uint32_t a, b, total = 48000 / 10;
+    uint8_t whole[STREAM_RING], pieces[STREAM_RING];
+    uint16_t whole_us[STREAM_RING];
+    uint32_t a, b, total = 48000 / 5;
 
     sine(pcm, total, 150, 0.6, 0);
     stream_init(&stream, WF_VMAX_MV);
     stream_push_pcm(&stream, pcm, total);
-    stream_end(&stream);
-    a = take_all(whole, sizeof(whole));
+    a = take_all(whole);
+    memcpy(whole_us, periods, sizeof(whole_us));
     stream_init(&stream, WF_VMAX_MV);
     for (uint32_t done = 0; done < total; done += 7) {
         stream_push_pcm(&stream, pcm + done, total - done < 7 ? total - done : 7);
     }
-    stream_end(&stream);
-    b = take_all(pieces, sizeof(pieces));
-    assert(a == b && a == total / 6 && !memcmp(whole, pieces, a));
+    b = take_all(pieces);
+    assert(a == b && a >= 34 && a <= 35 && !memcmp(whole, pieces, a) && !memcmp(whole_us, periods, a * 2));
+    assert(periods[a - 1] > LRA_PERIOD_US);    /* 150 Hz: the carrier from the seventh period on */
 }
 
 static void test_overflow(void) {
     stream_init(&stream, WF_VMAX_MV);
-    sine(pcm, 48000, 174, 0.3, 0);
-    stream_push_pcm(&stream, pcm, 48000);
-    assert(stream_queued(&stream) == STREAM_RING && stream.ahead_n == STREAM_AHEAD &&
-           stream.told.dropped == 8000 - STREAM_RING - STREAM_AHEAD);
+    sine(pcm, 48000 * 2, 174, 0.3, 0);
+    stream_push_pcm(&stream, pcm, 48000 * 2);
+    assert(stream_queued(&stream) == STREAM_RING && stream.told.dropped == stream.told.periods - STREAM_RING);
     stream_flush(&stream);
-    assert(stream_queued(&stream) == 0 && !stream.burst);
+    assert(stream_queued(&stream) == 0 && !stream.burst && stream.last == 0);
 }
 
 static void test_click(void) {
-    int8_t out[STREAM_RING];
-    uint32_t cycle = (STREAM_RATE_HZ * 10 + VIB_CAL_F0_DECIDHZ / 2) / VIB_CAL_F0_DECIDHZ;
+    uint8_t out[STREAM_RING];
 
     stream_init(&stream, WF_VMAX_MV);
     stream_push_click(&stream, 9);
-    assert(!stream.burst && stream_queued(&stream) == cycle + STREAM_SAMPLES(STREAM_GAP_US));
-    take_all(out, sizeof(out));
-    assert(cycle == 46 && out[11] >= 125 && out[34] <= -125 && out[0] == 0);
-    for (uint32_t i = 1; i < cycle / 2; i++) assert(out[i] > 0 && out[cycle / 2 + i] < 0);
-    stream_init(&stream, WF_VMAX_MV);
+    assert(!stream.burst && take_all(out) == 2 && out[0] == 255 && out[1] == 255);
     stream_push_click(&stream, 3);
-    take_all(out, sizeof(out));
-    assert(out[11] >= 75 && out[11] <= 80);    /* 3/9 of full scale on the curve: 0.333^0.4428 = 0.615 */
+    assert(take_all(out) == 2 && out[0] == 85 && out[1] == 85 && on_resonance(2));    /* 3/9, linear */
 }
 
-/* the taps of intensity 1.0, 0.6 and 0.3 as iOS rendered them: at the HAL's STRONG/MEDIUM/LIGHT ratios */
-static uint32_t tap_peak(double amplitude, double hz) {
-    int8_t out[STREAM_RING];
-    stream_init(&stream, WF_VMAX_MV);
-    memset(pcm, 0, sizeof(pcm));
-    sine(pcm + 480, 48000 * 3 / 2 / (uint32_t)hz, hz, amplitude, 0);   /* one and a half cycles */
-    stream_push_pcm(&stream, pcm, 48000 / 10);
-    assert(!stream.burst);
-    take_all(out, sizeof(out));
-    return stream.told.peak_out;
-}
-
-static void test_strength(void) {
-    uint32_t strong = tap_peak(12417 / 32768.0, 193), medium = tap_peak(6391 / 32768.0, 226), light = tap_peak(2596 / 32768.0, 200);
-    assert(strong >= 80 && strong <= 85);      /* 0.379^0.4428 = 0.651 of 127 */
-    assert(medium * 100 >= strong * 72 && medium * 100 <= strong * 78);
-    assert(light * 100 >= strong * 47 && light * 100 <= strong * 53);
-    assert(tap_peak(1.0, 174) == 127);         /* full scale stays full scale */
-}
-
-/* the gain is the same across a tap: its sine keeps its shape, scaled */
-static void test_shape(void) {
-    int8_t out[STREAM_RING];
-    uint32_t n, first = 0;
-    int16_t *in;
-    double ratio = 0;
-
-    stream_init(&stream, WF_VMAX_MV);
-    memset(pcm, 0, sizeof(pcm));
-    sine(pcm + 600, 48000 * 3 / 2 / 174, 174, 0.15, 0);
-    stream_push_pcm(&stream, pcm, 48000 / 10);
-    n = take_all(out, sizeof(out));
-    in = pcm + 600;
-    while (first < n && out[first] == 0) first++;
-    for (uint32_t i = first; i < first + 30 && i < n; i++) {
-        double x = (in[(i - first) * 6] + in[(i - first) * 6 + 1] + in[(i - first) * 6 + 2] + in[(i - first) * 6 + 3] +
-                    in[(i - first) * 6 + 4] + in[(i - first) * 6 + 5]) / 6.0 * 127 / 32767;
-        if (fabs(x) < 8) continue;
-        if (ratio == 0) ratio = out[i] / x;
-        assert(fabs(out[i] / x - ratio) <= 0.06 * ratio + 1.0 / fabs(x));
-    }
-    assert(ratio > 2.7 && ratio < 3.0);        /* 0.15 of full scale on the curve: 0.15^-0.557 = 2.88 */
-}
-
-/* a tap's quiet tail keeps the tap's gain: the envelope falls slowly, the tail is not boosted on its own */
-static void test_tail(void) {
-    int8_t out[STREAM_RING];
-    uint32_t n, cycle = 48000 / 174, head = cycle * 3 / 2;
-    int tap = 0, tail = 0;
-
-    stream_init(&stream, WF_VMAX_MV);
-    memset(pcm, 0, sizeof(pcm));
-    sine(pcm + 480, head, 174, 0.4, 0);
-    sine(pcm + 480 + head, 2 * cycle, 174, 0.04, head);
-    stream_push_pcm(&stream, pcm, 48000 / 10);
-    n = take_all(out, sizeof(out));
-    for (uint32_t i = 0; i < n; i++) {
-        int v = out[i] < 0 ? -out[i] : out[i];
-        if (i < head / 6) tap = v > tap ? v : tap;
-        else if (i > head / 6 + STREAM_AHEAD) tail = v > tail ? v : tail;
-    }
-    /* the tail at a tenth of the tap stays near a tenth of it; on its own it would get 0.04^-0.557 = 6x */
-    assert(tap >= 80 && tail * 100 <= tap * 14);
-}
-
-/* a continuous vibration: the curve's kick in the window, its own level after, under vmax-mv */
-static void test_continuous(void) {
-    int8_t out[STREAM_RING];
-    uint32_t n, transient = STREAM_SAMPLES(TRANSIENT_US);
-    int early = 0, late = 0;
-
-    stream_init(&stream, WF_VMAX_MV);
-    sine(pcm, 48000 / 4, 112, 8451 / 32768.0, 0);
-    stream_push_pcm(&stream, pcm, 48000 / 4);
-    n = take_all(out, sizeof(out));
-    for (uint32_t i = 0; i < n; i++) {
-        int v = out[i] < 0 ? -out[i] : out[i];
-        if (i < transient) early = v > early ? v : early;
-        if (i > transient + 400) late = v > late ? v : late;
-    }
-    assert(early >= 66 && early <= 72);        /* 0.258^0.4428 = 0.549 of 127 */
-    assert(late >= 31 && late <= 35);          /* 0.258 of 127: the waveform's own level */
-}
-
-/* iOS stops writing in the middle of a burst: stream_end queues what was ahead */
+/* iOS stops writing in the middle of a burst: stream_end plays the period under way */
 static void test_writer_stops(void) {
+    uint8_t out[STREAM_RING];
+
     stream_init(&stream, WF_VMAX_MV);
-    sine(pcm, 48 * 9, 174, 0.7, 0);            /* 9 ms, no silence after */
-    stream_push_pcm(&stream, pcm, 48 * 9);
-    assert(stream.burst && stream.ahead_n == STREAM_AHEAD && stream_queued(&stream) == 72 - STREAM_AHEAD);
+    sine(pcm, 48 * 3, 174, 0.7, 0);            /* 3 ms, no silence after */
+    stream_push_pcm(&stream, pcm, 48 * 3);
+    assert(stream.burst && stream_queued(&stream) == 0);
     stream_end(&stream);
-    assert(!stream.burst && stream.ahead_n == 0 && stream_queued(&stream) == 72);
+    assert(!stream.burst && stream.last == 0 && take_all(out) == 1 && out[0] >= 176 && out[0] <= 180);
 }
 
 /* ---- the driver's register sequences --------------------------------------------------- */
 static void reset_block(void) {
     memset(regs, 0, sizeof(regs));
-    fifo_len = fifo_played = 0;
     sticky_fault = 0;
     logged = 0;
     broken = playing = configured = written = false;
     regs[HAP_CFG_VMAX_HDRM] = 0x80;             /* bits outside [6:0] are kept */
     regs[HAP_CFG_AUTORES_CFG] = HAP_AUTORES_EN | 0x0b;
-    regs[HAP_PTN_FIFO_PLAY_RATE] = 0x30;        /* the pattern memory's rate in [7:4] is kept */
-    regs[HAP_CFG_CAL_EN] = HAP_CAL_RC_CLK_AUTO | 0x01;
 }
 
 static void test_configure(void) {
     reset_block();
     level = 4;
-    fifo_vmax_mv = WF_VMAX_MV;
+    vmax_ios_mv = WF_VMAX_MV;
     assert(configure() && configured && !broken);
     assert(regs[HAP_CFG_VMAX] == WF_VMAX_MV / VMAX_STEP_MV);
     assert(regs[HAP_CFG_VMAX_HDRM] == (0x80 | 1000 / VMAX_HDRM_STEP_MV));
     assert(regs[HAP_CFG_AUTORES_CFG] == 0x0b);
-    assert(regs[HAP_PTN_MMAP_FIFO] == HAP_MMAP_FIFO_ALL);
     assert(regs[HAP_CFG_DRV_WF_SEL] == 0x11 && regs[HAP_CFG_BRAKE_MODE] == 0x41);
     assert(regs[HAP_CFG_TLRA_HIGH] == (LRA_PERIOD_US / 5) >> 8 && regs[HAP_CFG_TLRA_HIGH + 1] == (uint8_t)(LRA_PERIOD_US / 5));
     assert(!memcmp(&regs[HAP_PTN_BRAKE_SAMPLES], "\xff\x3f\x1f\0\0\0\0\0", 8));
     assert(last_write_to(HAP_CFG_SPMI_PLAY) == ~0u);   /* configuring plays nothing */
 
     reset_block();
-    fifo_vmax_mv = CUSTOM_VMAX_MV;
+    vmax_ios_mv = CUSTOM_VMAX_MV;
     assert(configure());
     assert(regs[HAP_CFG_VMAX] == CUSTOM_VMAX_MV / VMAX_STEP_MV && regs[HAP_CFG_VMAX_HDRM] == (0x80 | 1500 / VMAX_HDRM_STEP_MV));
 
     reset_block();
-    level = 3;                                  /* DIRECT_PLAY keeps the device tree's vmax-mv */
+    level = 3;                                  /* level 3's drive keeps the device tree's vmax-mv */
     assert(configure());
     assert(regs[HAP_CFG_VMAX] == VMAX_MV / VMAX_STEP_MV && regs[HAP_CFG_VMAX_HDRM] == (0x80 | 500 / VMAX_HDRM_STEP_MV));
     level = 4;
-    fifo_vmax_mv = WF_VMAX_MV;
+    vmax_ios_mv = WF_VMAX_MV;
 }
 
-static void test_stream_sequence(void) {
-    uint32_t filled = 0, wrote = 0;
-    unsigned flush, din_first, din_last, play_at;
-
+static void test_direct_sequence(void) {
     reset_block();
-    stream_init(&stream, WF_VMAX_MV);
-    sine(pcm, 48000 / 10, 174, 0.5, 0);
-    stream_push_pcm(&stream, pcm, 48000 / 10); /* 800 samples come, the burst going on */
     regs[HAP_CFG_FAULT_STATUS] = 0x04;          /* a short circuit flagged before, which clearing clears */
-    assert(fifo_start(false) && playing && !broken);
-    assert(regs[HAP_CFG_FAULT_STATUS] == 0);
-    assert(regs[HAP_PTN_FIFO_PLAY_RATE] == (0x30 | HAP_FIFO_RATE_8KHZ));
-    assert((regs[HAP_CFG_RC_CLK_CAL_COUNT] & 0x03) == RC_CLK_CAL_COUNT >> 8 &&
-           regs[HAP_CFG_RC_CLK_CAL_COUNT + 1] == (RC_CLK_CAL_COUNT & 0xff));
-    assert(regs[HAP_CFG_CAL_EN] == (HAP_CAL_RC_CLK_MANUAL | 0x01));
-    flush = ~0u;
-    for (unsigned i = 0; i < logged; i++) {
-        if (log_[i].addr == HAP_PTN_MEM_OP_ACCESS && log_[i].bytes[0] == HAP_MEM_FLUSH_RELOAD) { flush = i; break; }
-    }
-    din_first = ~0u;
-    for (unsigned i = 0; i < logged; i++) if (log_[i].addr == HAP_PTN_FIFO_DIN) { din_first = i; break; }
-    din_last = last_write_to(HAP_PTN_FIFO_DIN);
-    play_at = last_write_to(HAP_CFG_SPMI_PLAY);
-    assert(flush < din_first && din_last < play_at && play_at == logged - 1);
-    assert(log_[flush + 1].addr == HAP_PTN_MEM_OP_ACCESS && log_[flush + 1].bytes[0] == 0);
-    assert(regs[HAP_CFG_SPMI_PLAY] == (HAP_PLAY | HAP_SRC_FIFO));
-    assert(fifo_len == STREAM_FEED_MAX && stream_queued(&stream) == 800 - STREAM_AHEAD - STREAM_FEED_MAX);
-    assert(run.wrote == STREAM_FEED_MAX && run.took == STREAM_FEED_MAX && run.fed == STREAM_FEED_MAX &&
-           run.played_us == fake_now && !run.dry);
+    assert(direct_start(200) && playing && !broken);
+    assert(regs[HAP_CFG_FAULT_STATUS] == 0 && regs[HAP_PTN_DIRECT_PLAY] == 200);
+    assert(regs[HAP_CFG_SPMI_PLAY] == (HAP_PLAY | HAP_SRC_DIRECT));
+    assert(last_write_to(HAP_PTN_DIRECT_PLAY) < last_write_to(HAP_CFG_SPMI_PLAY));   /* the amplitude, then the play */
+    assert(direct_stop(LRA_PERIOD_US) && !playing && regs[HAP_CFG_SPMI_PLAY] == HAP_SRC_DIRECT);
+    assert(last_write_to(HAP_CFG_TLRA_HIGH) == ~0u);    /* on the resonance the period stays as configured */
+}
 
-    /* fed as it plays, never over the FIFO's room, always four samples a write */
-    play(100);
-    assert(fifo_feed(false, &filled, &wrote) && filled == STREAM_FEED_MAX - 100 && wrote == STREAM_FEED_MAX);
-    assert(fifo_len == 2 * STREAM_FEED_MAX);
-    fifo_len = fifo_played + HAP_FIFO_BYTES - 2;  /* two samples of room: nothing fits a write of four */
-    logged = 0;
-    assert(fifo_feed(false, &filled, &wrote) && logged == 0 && wrote == 0);
-    fifo_len = fifo_played;
-
-    /* a partial group waits while the burst goes on, and is padded once it is over */
-    stream_flush(&stream);
-    stream.head += 3;
-    stream.ring[(stream.head - 3) % STREAM_RING] = 5;
-    stream.ring[(stream.head - 2) % STREAM_RING] = 6;
-    stream.ring[(stream.head - 1) % STREAM_RING] = 7;
-    logged = 0;
-    assert(fifo_feed(false, &filled, &wrote) && logged == 0 && wrote == 0 && stream_queued(&stream) == 3);
-    assert(fifo_feed(true, &filled, &wrote) && logged == 1 && wrote == 4 && log_[0].count == 4 && stream_queued(&stream) == 0);
-    assert(!memcmp(log_[0].bytes, "\x05\x06\x07\x00", 4));
-
-    /* the end: play off, the FIFO's rate and the RC clock back to what every other source uses */
-    play(16);
-    assert(fifo_stop() && !playing);
-    assert(regs[HAP_CFG_SPMI_PLAY] == HAP_SRC_FIFO);
-    assert(regs[HAP_PTN_FIFO_PLAY_RATE] == (0x30 | HAP_FIFO_RATE_T_LRA));
-    assert(regs[HAP_CFG_CAL_EN] == (HAP_CAL_RC_CLK_AUTO | 0x01));
+/* a long burst's carrier: the period written with the play on, read back; the motor's back after the stop */
+static void test_period_sequence(void) {
+    reset_block();
+    assert(configure() && regs[HAP_CFG_TLRA_HIGH + 1] == (uint8_t)(LRA_PERIOD_US / 5));
+    assert(direct_start(200) && playing);
+    assert(set_period(7460) && playing && !broken);
+    assert(regs[HAP_CFG_TLRA_HIGH] == (7460 / 5) >> 8 && regs[HAP_CFG_TLRA_HIGH + 1] == (uint8_t)(7460 / 5));
+    assert(last_write_to(HAP_CFG_TLRA_HIGH) > last_write_to(HAP_CFG_SPMI_PLAY));
+    assert(direct_stop(7460) && !playing && !broken);
+    assert(regs[HAP_CFG_TLRA_HIGH] == (LRA_PERIOD_US / 5) >> 8 && regs[HAP_CFG_TLRA_HIGH + 1] == (uint8_t)(LRA_PERIOD_US / 5));
+    assert(last_write_to(HAP_CFG_TLRA_HIGH) > last_write_to(HAP_CFG_SPMI_PLAY));    /* stop, brake, then the period */
+    assert(set_period(DRIVE_MAX_US) && regs[HAP_CFG_TLRA_HIGH] == (DRIVE_MAX_US / 5) >> 8);
 }
 
 static void test_faults(void) {
@@ -451,29 +443,33 @@ static void test_faults(void) {
     reset_block();
     regs[HAP_CFG_FAULT_STATUS] = 0x01;
     sticky_fault = 0x01;
-    stream_init(&stream, WF_VMAX_MV);
-    stream_push_click(&stream, 5);
-    assert(!fifo_start(true) && broken && last_write_to(HAP_CFG_SPMI_PLAY) == ~0u);
+    assert(!direct_start(100) && broken && last_write_to(HAP_CFG_SPMI_PLAY) == ~0u);
 }
 
 int main(void) {
     test_silence();
     test_tap();
+    test_s2j_events();
+    test_bounds();
+    test_continuous(112, 8451 / 32768.0);
+    test_continuous(56, 0.5);
+    test_continuous(44, 0.5);
+    test_continuous(150, 0.3);
+    test_continuous(174, 0.3);
+    test_long_low();
+    test_charger_curve();
     test_limiter(WF_VMAX_MV);
     test_limiter(CUSTOM_VMAX_MV);
     test_limiter(VMAX_MV);
     test_chunks();
     test_overflow();
     test_click();
-    test_strength();
-    test_shape();
-    test_tail();
-    test_continuous();
     test_writer_stops();
     test_configure();
-    test_stream_sequence();
+    test_direct_sequence();
+    test_period_sequence();
     test_faults();
-    puts("haptic stream tests passed");
+    puts("haptic drive tests passed");
     return 0;
 }
 '''
@@ -482,20 +478,17 @@ int main(void) {
 def main():
     data = (DIR / "annibale_haptic_data.h").read_text()
     # the device tree's numbers the voltage bounds come from (qcom,hv-haptics@f000)
-    for name, value in (("VMAX_MV", 0x514), ("WF_VMAX_MV", 0xe10), ("CUSTOM_VMAX_MV", 0x206c),
-                        ("RC_CLK_CAL_COUNT", 0x23a), ("LRA_PERIOD_US", 0x1652)):
+    for name, value in (("VMAX_MV", 0x514), ("WF_VMAX_MV", 0xe10), ("CUSTOM_VMAX_MV", 0x206c), ("LRA_PERIOD_US", 0x1652)):
         match = re.search(r"#define\s+" + name + r"\s+(0x[0-9a-fA-F]+|\d+)\b", data)
         assert match and int(match.group(1), 0) == value, name
-    # the boot-arg can only move the FIFO's VMAX between vmax-mv and custom_vmax_mv
-    assert re.search(r"fifo_vmax_mv\s*=\s*fifo_vmax_mv\s*<\s*VMAX_MV\s*\?\s*VMAX_MV\s*:\s*fifo_vmax_mv\s*>\s*"
-                     r"CUSTOM_VMAX_MV\s*\?\s*CUSTOM_VMAX_MV\s*:\s*fifo_vmax_mv;", DRIVER)
+    # the boot-arg can only move level 4's VMAX between vmax-mv and custom_vmax_mv
+    assert re.search(r"vmax_ios_mv\s*=\s*vmax_ios_mv\s*<\s*VMAX_MV\s*\?\s*VMAX_MV\s*:\s*vmax_ios_mv\s*>\s*"
+                     r"CUSTOM_VMAX_MV\s*\?\s*CUSTOM_VMAX_MV\s*:\s*vmax_ios_mv;", DRIVER)
     functions = "".join(extract_function(DRIVER, name) for name in FUNCTIONS)
-    run_struct = re.search(r"static struct \{[^}]*\} run;", DRIVER)
-    assert run_struct, "missing the stream's run record"
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "haptic.c"
         binary = Path(tmp) / "haptic"
-        source.write_text(HARNESS.replace("DRIVER_FUNCTIONS", functions).replace("RUN_STRUCT", run_struct.group(0)))
+        source.write_text(HARNESS.replace("DRIVER_FUNCTIONS", functions))
         subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
                         "-I", str(DIR), str(source), "-o", str(binary)], check=True)
