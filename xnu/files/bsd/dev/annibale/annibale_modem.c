@@ -250,8 +250,12 @@ static LCK_MTX_DECLARE(mpss_glink_lock, &modem_lck_grp);
 static bool modem_inited;
 static uint32_t modem_boot_arg;
 /* bb=1: CommCenter's baseband manager talks QMI to the modem through the bridge (iokit/Kernel/AnnibaleBaseband.cpp);
- * the kernel's own UIM, DMS, NAS, WDS and WMS clients then only look their servers up and send nothing. */
+ * the kernel's own UIM, DMS, NAS, WDS and WMS clients then only look their servers up, and DMS only reads the
+ * operating mode (annibale_modem_poll.inc). */
 static uint32_t modem_bb_arg;
+/* annibale_modem_ssr.inc: the MSS rail and crypto path votes held from the start until MPSS hands over, and DSM 1 & 2
+ * given to the MSA (once per boot). */
+static bool mpss_proxy_mss, mpss_proxy_ce0, mpss_dsm_assigned;
 static volatile uint32_t *smem_base;
 static uint64_t smem_phys_active = SM8750_SMEM_PHYS;
 static vm_offset_t ipcc_base;
@@ -378,6 +382,7 @@ extern int annibale_bb_pending(void);
 extern void annibale_bb_modem_reset(void);
 extern void annibale_bb_report(void);
 extern void annibale_tftp_poll(void (*rx_poll)(void));
+#include "annibale_modem_ssr.inc"
 
 /* ---- SMEM GLINK IPCRTR transport with MPSS (partition 0 <-> 1) ------------------------------------- */
 
@@ -720,7 +725,7 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 			uim_requeried_online = true;
 			qmi_slots[SLOT_UIM].queried = false;
 		}
-		if (want_online && dms_retry_count < 4u) {
+		if (want_online && modem_bb_arg == 0 && dms_retry_count < 4u) {
 			static const uint8_t online_tlv[] = { 0x01, 0x01, 0x00, 0x00 };
 			if (modem_qmi_send(SLOT_DMS, QMI_DMS_SET_OPERATING_MODE, online_tlv, sizeof(online_tlv)) == 0) {
 				dms_retry_count++;
@@ -944,6 +949,7 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 
 		modem_worker_glink_tick(tick, &smp2p_seen, &smp2p_last_val, &smp2p_last_flags,
 		    &newly_open, &retry_hello, &is_open, &rcid_snap, &intent_snap);
+		modem_ssr_tick();
 
 		if (newly_open) {
 			lck_mtx_lock(&modem_lock);

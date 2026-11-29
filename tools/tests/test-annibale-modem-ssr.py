@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""Host tests for the MPSS lifecycle: SMP2P SSR ack, err-fatal edge, handover and the crash handler (annibale_modem_ssr.inc),
+and the read-only operating mode query of bb=1."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+ANNIBALE = ROOT / "xnu/files/bsd/dev/annibale"
+
+modem_src = (ANNIBALE / "annibale_modem.c").read_text()
+boot_inc = (ANNIBALE / "annibale_modem_boot.inc").read_text()
+ssr_inc = (ANNIBALE / "annibale_modem_ssr.inc").read_text()
+
+
+def between(text, start, end):
+    return text[text.index(start):text.index(end)]
+
+
+# Wiring in the production sources.
+assert modem_src.count('#include "annibale_modem_ssr.inc"') == 1
+assert modem_src.index('#include "annibale_modem_svc.inc"') < modem_src.index('#include "annibale_modem_ssr.inc"')
+assert 'static bool mpss_proxy_mss, mpss_proxy_ce0, mpss_dsm_assigned;' in modem_src
+loop = between(modem_src, "modem_worker_thread(__unused void *arg", "/* ---- /dev/annibale-modem character device")
+assert loop.index("modem_worker_glink_tick(") < loop.index("modem_ssr_tick();")
+bringup = between(boot_inc, "static void\nmodem_bringup_sequence(", "static void mpss_glink_poll_rx(void);")
+assert "mpss_proxy_mss = mss_ok;" in bringup and "mpss_proxy_ce0 = ce0_ok;" in bringup
+assert bringup.index("if (!mpss_dsm_assigned) {") < bringup.index("annibale_tz_assign_mem(MPSS_DSM1_MEM_PHYS")
+assert bringup.index("smp2p_mpss_read_slave(&smp2p_prev, NULL);") < bringup.index("annibale_tz_pas_auth_reset_detail(fw_pas")
+assert "uint32_t rose = val & ~smp2p_prev;" in bringup and "(rose & SMP2P_MPSS_READY) != 0" in bringup
+assert "mpss_crashed = true;" in bringup and "mpss_running = true;" in bringup
+
+# bb=1: CommCenter owns the operating mode; the kernel's DMS client reads it and never sets it.
+poll_inc = (ANNIBALE / "annibale_modem_poll.inc").read_text()
+bb_branch = between(poll_inc, "if (modem_bb_arg != 0) {", "goto loc;")
+assert "QMI_DMS_GET_OPERATING_MODE" in bb_branch and "SET_OPERATING_MODE" not in bb_branch
+assert "if (want_online && modem_bb_arg == 0 && dms_retry_count < 4u) {" in modem_src
+
+smp2p_types = between(boot_inc, "struct modem_smp2p_item {", "static void\nsmem_read_bytes(")
+flags_decl = between(boot_inc, "static volatile bool mpss_pas_dtb_authed", "static uint32_t\nsmem_find_mpss_item(")
+read_slave = between(boot_inc, "static bool\nsmp2p_mpss_read_slave(", "static void\nmodem_sanitize_crash_str(")
+glink_tick = between(boot_inc, "static void\nmodem_worker_glink_tick(", "static bool\nmodem_pas_shutdown_active(")
+
+harness = rf'''
+#include <assert.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+typedef uintptr_t vm_offset_t;
+#define SMEM_HOST_MPSS                  1u
+#define ITEM_SMP2P_MPSS_OURS            428u
+#define ITEM_SMP2P_MPSS_THEIRS          435u
+#define SMP2P_MAGIC                     0x504d5324u
+#define SMP2P_VERSION                   1u
+#define SMP2P_SSR_ACK                   (1u << 0)
+#define SMP2P_MPSS_FATAL                (1u << 0)
+#define SMP2P_MPSS_READY                (1u << 1)
+#define SMP2P_MPSS_HANDOVER             (1u << 2)
+#define IPCC_SIG_GLINK                  0u
+#define IPCC_SIG_SMP2P                  2u
+#define GLINK_CMD_VERSION               0u
+#define QRTR_NODE_MPSS                  0u
+#define MPSS_FW_PAS_ID                  4u
+#define MPSS_DTB_PAS_ID                 38u
+#define ANNIBALE_RPMPD_LEVEL_OFF        0u
+#define MODEM_STATE_OFF                 0u
+#define MODEM_STATE_REGISTERED          5u
+#define SLOT_COUNT                      7u
+#define RMTFS_MAX_CALLERS               16u
+
+static char events[160][96];
+static unsigned n_events;
+static void ev(const char *fmt, ...) {{
+    va_list ap;
+    va_start(ap, fmt);
+    assert(n_events < 160u);
+    vsnprintf(events[n_events++], sizeof(events[0]), fmt, ap);
+    va_end(ap);
+}}
+static int find_ev(const char *s) {{
+    for (unsigned i = 0; i < n_events; i++) if (strcmp(events[i], s) == 0) return (int)i;
+    return -1;
+}}
+static char last_log[512];
+static int host_printf(const char *fmt, ...) {{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(last_log, sizeof(last_log), fmt, ap);
+    va_end(ap);
+    fputs(last_log, stdout);
+    return n;
+}}
+#define printf host_printf
+static size_t host_strlcpy(char *d, const char *s, size_t n) {{
+    size_t l = strlen(s);
+    if (n != 0) {{ size_t c = l < n - 1 ? l : n - 1; memcpy(d, s, c); d[c] = 0; }}
+    return l;
+}}
+#define strlcpy host_strlcpy
+
+/* SMEM: our item and the remote's, and the TCSR mutex 3 register. */
+static uint32_t mock_smem[0x800];
+#define OURS_OFF   0x100u
+#define THEIRS_OFF 0x400u
+static bool theirs_present = true;
+static unsigned ipcc_smp2p_rings, smp2p_reads;
+static uint32_t smem_rd(uint32_t off) {{ return mock_smem[off / 4u]; }}
+static void smem_wr(uint32_t off, uint32_t v) {{ mock_smem[off / 4u] = v; }}
+static void smem_read_bytes(uint32_t off, void *dst, uint32_t len) {{ memcpy(dst, (uint8_t *)mock_smem + off, len); }}
+static uint32_t smem_find_mpss_item(uint32_t item, uint32_t *size_out) {{
+    if (item == ITEM_SMP2P_MPSS_THEIRS) smp2p_reads++;
+    if (item == ITEM_SMP2P_MPSS_THEIRS && !theirs_present) return 0;
+    *size_out = 0x200u;
+    return item == ITEM_SMP2P_MPSS_OURS ? OURS_OFF : item == ITEM_SMP2P_MPSS_THEIRS ? THEIRS_OFF : 0;
+}}
+static void ipcc_ring_mpss(uint32_t sig) {{ if (sig == IPCC_SIG_SMP2P) ipcc_smp2p_rings++; }}
+static uint32_t mock_tcsr_lock;
+static vm_offset_t tcsr_lock_base = (vm_offset_t)&mock_tcsr_lock;
+static void mmio_wr(vm_offset_t a, uint32_t v) {{ *(volatile uint32_t *)a = v; ev("lock<-%u", v); }}
+
+/* Locks and the driver state the handler resets. */
+static int modem_lock, mpss_glink_lock;
+static void lck_mtx_lock(int *l) {{ assert(*l == 0); *l = 1; }}
+static void lck_mtx_unlock(int *l) {{ assert(*l == 1); *l = 0; }}
+static struct {{
+    bool ready, ipcrtr_open, logged_stall, version_sent, qrtr_attached, qrtr_hello_pending;
+    uint32_t our_features, their_cid, their_intent_count, rx_count, tx_count;
+}} mpss_glink;
+static volatile uint32_t *smem_base = mock_smem;
+static bool mpss_glink_locate_queues(void) {{ return false; }}
+static void mpss_glink_poll_rx(void) {{ }}
+static bool mpss_glink_write_raw(uint16_t c, uint16_t p1, uint32_t p2, const void *d, uint32_t l) {{
+    (void)c; (void)p1; (void)p2; (void)d; (void)l; return true;
+}}
+static bool mpss_glink_has_free_intent(uint32_t s) {{ (void)s; return true; }}
+static void mpss_glink_log_stall_diag(unsigned t) {{ (void)t; }}
+static unsigned crash_reason_logs;
+static void modem_log_crash_reason(void) {{ crash_reason_logs++; }}
+
+static struct {{ bool queried; }} qmi_slots[SLOT_COUNT];
+static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
+static uint8_t dms_retry_count;
+static uint32_t dms_retry_at_tick, wds_pkt_handle;
+static struct {{
+    uint32_t state, sim_state, reg_state, signal_bars, call_state;
+    int32_t rsrp_dbm;
+    uint32_t ipv4_addr, ipv4_gw, ipv4_dns1, ipv4_dns2;
+    char rat[16], operator_name[32];
+}} modem_status;
+static unsigned sysctl_syncs;
+static void modem_sync_sysctls(void) {{ assert(modem_lock == 1); sysctl_syncs++; }}
+static struct {{ bool open; uint32_t part_idx, rd_ops, wr_ops; }} rmtfs_callers[RMTFS_MAX_CALLERS];
+
+static bool mpss_proxy_mss, mpss_proxy_ce0;
+{flags_decl}
+static void modem_sleep_ms(uint32_t ms) {{ ev("sleep %u", ms); }}
+
+/* Platform calls, recorded in order. */
+static void annibale_bb_modem_reset(void) {{ ev("bb reset"); }}
+static uint32_t last_bye[13];
+static void annibale_qrtr_input(const void *d, uint32_t len) {{
+    assert(mpss_glink_lock == 0 && modem_lock == 0 && len == sizeof(last_bye));
+    memcpy(last_bye, d, len);
+    ev("qrtr bye");
+}}
+static void annibale_qrtr_attach_node(uint32_t node, int (*send)(const void *, uint32_t)) {{
+    ev("attach %u %s", node, send == NULL ? "none" : "send");
+}}
+static unsigned pas_fail_left;
+static int64_t annibale_tz_pas_shutdown(uint32_t pas, uint64_t *res1) {{
+    ev("PAS_SHUTDOWN %u", pas);
+    if (pas == MPSS_FW_PAS_ID && pas_fail_left != 0) {{ pas_fail_left--; *res1 = 0; return -22; }}
+    *res1 = 0;
+    return 0;
+}}
+static bool annibale_aoss_send_msg(const char *m) {{ ev("aoss %s", strstr(m, "val: off") ? "off" : "on"); return true; }}
+static bool annibale_rpmh_arc_vote(const char *n, uint32_t lv) {{ ev("arc %s %u", n, lv); return true; }}
+static bool annibale_rpmh_bcm_vote(const char *n, uint64_t bw, uint32_t raw) {{ ev("bcm %s %llu %u", n, (unsigned long long)bw, raw); return true; }}
+static bool bringup_starts = true;
+static void modem_bringup_sequence(void) {{
+    ev("bringup");
+    mpss_pas_fw_authed = mpss_pas_dtb_authed = bringup_starts;
+    mpss_proxy_mss = mpss_proxy_ce0 = true;
+    mpss_running = bringup_starts;
+}}
+
+{smp2p_types}
+{read_slave}
+{glink_tick}
+{ssr_inc}
+
+static void set_theirs(uint32_t features, uint32_t flags, uint32_t val) {{
+    struct modem_smp2p_item it;
+    memset(&it, 0, sizeof(it));
+    it.magic = SMP2P_MAGIC;
+    it.version = SMP2P_VERSION | (features << 8);
+    it.valid = 1;
+    it.flags = flags;
+    strcpy(it.entry[0].name, "slave-kernel");
+    it.entry[0].value = val;
+    memcpy((uint8_t *)mock_smem + THEIRS_OFF, &it, sizeof(it));
+}}
+
+static void running_state(void) {{
+    mpss_pas_fw_authed = mpss_pas_dtb_authed = true;
+    mpss_running = true;
+    mpss_crashed = mpss_offline = mpss_stopping = false;
+    mpss_proxy_mss = mpss_proxy_ce0 = true;
+    mpss_glink.ready = mpss_glink.ipcrtr_open = true;
+    mpss_glink.rx_count = 41u;
+    mpss_glink.tx_count = 17u;
+    set_theirs(SMP2P_SSR_ACK, 0u, 0x107u);
+    n_events = 0;
+}}
+
+int main(void) {{
+    /* 1. SSR ack: RESTART_ACK of our item follows the remote's RESTART_DONE when both carry SSR_ACK. */
+    uint32_t v = 0, f = 0;
+    smem_wr(OURS_OFF + 16u, 0u);
+    set_theirs(SMP2P_SSR_ACK, 0u, 0x6u);
+    assert(smp2p_mpss_read_slave(&v, &f) && v == 0x6u && f == 0u && smem_rd(OURS_OFF + 16u) == 0u && ipcc_smp2p_rings == 0);
+    set_theirs(SMP2P_SSR_ACK, SMP2P_FLAG_RESTART_DONE, 0u);
+    assert(smp2p_mpss_read_slave(&v, NULL) && smem_rd(OURS_OFF + 16u) == SMP2P_FLAG_RESTART_ACK && ipcc_smp2p_rings == 1);
+    assert(smp2p_mpss_read_slave(&v, NULL) && ipcc_smp2p_rings == 1);
+    set_theirs(SMP2P_SSR_ACK, 0u, 0u);
+    assert(smp2p_mpss_read_slave(&v, NULL) && smem_rd(OURS_OFF + 16u) == 0u && ipcc_smp2p_rings == 2);
+    set_theirs(0u, SMP2P_FLAG_RESTART_DONE, 0u);
+    assert(smp2p_mpss_read_slave(&v, NULL) && smem_rd(OURS_OFF + 16u) == 0u && ipcc_smp2p_rings == 2);
+
+    /* 2. Worker tick: READY marks it running, err-fatal counts once when it rises. */
+    bool seen = false, n_open, r_hello, is_open;
+    uint32_t sv = 0, sf = 0, rcid, intents;
+    mpss_running = mpss_crashed = false;
+    set_theirs(SMP2P_SSR_ACK, 0u, 0x6u);
+    modem_worker_glink_tick(0u, &seen, &sv, &sf, &n_open, &r_hello, &is_open, &rcid, &intents);
+    assert(seen && sv == 0x6u && mpss_running && !mpss_crashed && crash_reason_logs == 0);
+    set_theirs(SMP2P_SSR_ACK, 0u, 0x106u);
+    modem_worker_glink_tick(4u, &seen, &sv, &sf, &n_open, &r_hello, &is_open, &rcid, &intents);
+    assert(!mpss_crashed);
+    set_theirs(SMP2P_SSR_ACK, 0u, 0x107u);
+    modem_worker_glink_tick(8u, &seen, &sv, &sf, &n_open, &r_hello, &is_open, &rcid, &intents);
+    assert(mpss_crashed && crash_reason_logs == 1);
+    mpss_crashed = false;
+    set_theirs(SMP2P_SSR_ACK, SMP2P_FLAG_RESTART_DONE, 0x107u);
+    modem_worker_glink_tick(12u, &seen, &sv, &sf, &n_open, &r_hello, &is_open, &rcid, &intents);
+    assert(!mpss_crashed && crash_reason_logs == 1);
+    set_theirs(SMP2P_SSR_ACK, 0u, 0x6u);
+    mpss_offline = true;
+    unsigned reads = smp2p_reads;
+    modem_worker_glink_tick(16u, &seen, &sv, &sf, &n_open, &r_hello, &is_open, &rcid, &intents);
+    assert(smp2p_reads == reads && sv == 0x107u);
+    mpss_offline = false;
+
+    /* 3. Handover: the MSS rail and crypto votes go once MPSS is up and has raised handover; not before. */
+    running_state();
+    set_theirs(SMP2P_SSR_ACK, 0u, 0x2u);
+    modem_ssr_tick();
+    assert(n_events == 0 && mpss_proxy_mss && mpss_proxy_ce0);
+    mpss_running = false;
+    set_theirs(SMP2P_SSR_ACK, 0u, 0x6u);
+    modem_ssr_tick();
+    assert(n_events == 0);
+    mpss_running = true;
+    modem_ssr_tick();
+    assert(n_events == 2 && strcmp(events[0], "arc mss.lvl 0") == 0 && strcmp(events[1], "bcm CE0 0 0") == 0);
+    assert(!mpss_proxy_mss && !mpss_proxy_ce0 && strstr(last_log, "handover, proxy votes dropped: mss.lvl=1 CE0=1"));
+    modem_ssr_tick();
+    assert(n_events == 2);
+
+    /* 4. Crash of a running MPSS: Linux rproc_stop order, then a restart. */
+    running_state();
+    for (unsigned i = 0; i < SLOT_COUNT; i++) qmi_slots[i].queried = true;
+    loc_rev_done = loc_reg_sent = loc_reg_ok = loc_probe_started = loc_probe_stopped = true;
+    dms_retry_count = 3; wds_pkt_handle = 9;
+    modem_status.state = MODEM_STATE_REGISTERED; modem_status.signal_bars = 3; modem_status.rsrp_dbm = -90;
+    strcpy(modem_status.rat, "LTE"); strcpy(modem_status.operator_name, "x");
+    rmtfs_callers[1].open = rmtfs_callers[2].open = true;
+    mock_tcsr_lock = MPSS_SMEM_HWLOCK_OWNER;
+    pas_fail_left = 2;
+    mpss_crashed = true;
+    modem_ssr_tick();
+    const char *order[] = {{
+        "bb reset", "qrtr bye", "attach 0 none", "PAS_SHUTDOWN 4", "sleep 100", "PAS_SHUTDOWN 4", "sleep 100",
+        "PAS_SHUTDOWN 4", "PAS_SHUTDOWN 38", "aoss off", "arc mss.lvl 0", "bcm CE0 0 0", "lock<-0", "bringup",
+    }};
+    assert(n_events == sizeof(order) / sizeof(order[0]));
+    for (unsigned i = 0; i < n_events; i++) assert(strcmp(events[i], order[i]) == 0);
+    const uint32_t bye[13] = {{ 1u, 3u, 0u, 0xfffffffeu, 0u, 20u, 1u, 0xfffffffeu, 3u, 0u, 0u, 0u, 0u }};
+    assert(memcmp(last_bye, bye, sizeof(bye)) == 0);
+    assert(!mpss_glink.ready && !mpss_glink.ipcrtr_open && !mpss_crashed && !mpss_offline && mpss_running);
+    for (unsigned i = 0; i < SLOT_COUNT; i++) assert(!qmi_slots[i].queried);
+    assert(!loc_rev_done && !loc_reg_sent && !loc_reg_ok && !loc_probe_started && !loc_probe_stopped);
+    assert(dms_retry_count == 0 && wds_pkt_handle == 0 && !rmtfs_callers[1].open && !rmtfs_callers[2].open);
+    assert(modem_status.state == MODEM_STATE_OFF && modem_status.signal_bars == 0 && modem_status.rsrp_dbm == -140);
+    assert(strcmp(modem_status.rat, "None") == 0 && modem_status.operator_name[0] == 0 && sysctl_syncs > 0);
+    assert(mock_tcsr_lock == 0 && mpss_crash_count == 1 && mpss_restart_count == 1);
+    assert(strstr(last_log, "MPSS crash #1 handled: GLINK rx=41 tx=17, PAS_SHUTDOWN modem=(0,0) tries=3 dtb=(0,0)") != NULL);
+    assert(strstr(last_log, "load_state off=1, proxy votes dropped=1, SMEM lock owner=0x2; restarting (restart 1 of 3)") != NULL);
+
+    /* 5. After handover the crash drops nothing more; an SMEM lock held by another host stays. */
+    running_state();
+    mpss_proxy_mss = mpss_proxy_ce0 = false;
+    mock_tcsr_lock = 1u;
+    mpss_crashed = true;
+    modem_ssr_tick();
+    assert(find_ev("arc mss.lvl 0") < 0 && find_ev("bcm CE0 0 0") < 0 && find_ev("lock<-0") < 0 && mock_tcsr_lock == 1u);
+    assert(find_ev("aoss off") >= 0 && find_ev("bringup") >= 0 && mpss_restart_count == 2);
+
+    /* 6. The restarts per boot are bounded; past them MPSS is left off and the worker stops polling it. */
+    running_state();
+    mpss_crashed = true;
+    modem_ssr_tick();
+    assert(mpss_restart_count == 3 && find_ev("bringup") >= 0);
+    running_state();
+    mpss_crashed = true;
+    modem_ssr_tick();
+    assert(find_ev("bringup") < 0 && mpss_offline && find_ev("PAS_SHUTDOWN 4") >= 0 && find_ev("aoss off") >= 0);
+    assert(strstr(last_log, "MPSS crash #4 handled") != NULL && strstr(last_log, "left off: restart limit reached (restart 3 of 3)") != NULL);
+    mpss_restart_count = 0;
+
+    /* 7. A crash before READY, a failed shutdown and a stop request leave MPSS off. */
+    running_state();
+    mpss_running = false;
+    mpss_crashed = true;
+    modem_ssr_tick();
+    assert(find_ev("bringup") < 0 && mpss_offline && strstr(last_log, "left off: it had not reached READY"));
+    running_state();
+    pas_fail_left = 1000;
+    mpss_crashed = true;
+    modem_ssr_tick();
+    assert(find_ev("bringup") < 0 && mpss_offline && mpss_pas_fw_authed && !mpss_pas_dtb_authed);
+    assert(strstr(last_log, "tries=50") && strstr(last_log, "left off: PAS_SHUTDOWN failed"));
+    unsigned sleeps = 0;
+    for (unsigned i = 0; i < n_events; i++) sleeps += strcmp(events[i], "sleep 100") == 0;
+    assert(sleeps == 49);
+    pas_fail_left = 0;
+    running_state();
+    mpss_stopping = true;
+    mpss_crashed = true;
+    modem_ssr_tick();
+    assert(find_ev("bringup") < 0 && mpss_offline && strstr(last_log, "left off: stop requested"));
+
+    /* 8. A restart whose image does not start gives the start's votes back and stays off. */
+    running_state();
+    bringup_starts = false;
+    mpss_crashed = true;
+    modem_ssr_tick();
+    int b = find_ev("bringup");
+    assert(b >= 0 && (unsigned)b + 4u == n_events && strcmp(events[b + 1], "aoss off") == 0);
+    assert(strcmp(events[b + 2], "arc mss.lvl 0") == 0 && strcmp(events[b + 3], "bcm CE0 0 0") == 0);
+    assert(mpss_offline && !mpss_proxy_mss && !mpss_proxy_ce0 && strstr(last_log, "did not start the image; left off"));
+
+    printf("ok  test-annibale-modem-ssr (SMP2P SSR ack, err-fatal edge, handover, crash stop order, bounded restart)\n");
+    return 0;
+}}
+'''
+
+with tempfile.TemporaryDirectory() as tmp:
+    src = Path(tmp) / "test.c"
+    exe = Path(tmp) / "test"
+    src.write_text(harness)
+    subprocess.run([
+        "cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+        "-fsanitize=address,undefined", "-fno-sanitize-recover=all", str(src), "-o", str(exe),
+    ], check=True)
+    subprocess.run([str(exe)], check=True)

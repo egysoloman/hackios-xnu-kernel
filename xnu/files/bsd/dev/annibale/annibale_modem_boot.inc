@@ -21,6 +21,11 @@ struct modem_smp2p_item {
 	} entry[16];
 };
 
+/* Header flags (Linux drivers/soc/qcom/smp2p.c): a restarted remote flips RESTART_DONE, the local side follows with
+ * RESTART_ACK when both items carry the SSR_ACK feature. */
+#define SMP2P_FLAG_RESTART_DONE         (1u << 0)
+#define SMP2P_FLAG_RESTART_ACK          (1u << 1)
+
 static void
 smem_read_bytes(uint32_t byte_off, void *dst, uint32_t len)
 {
@@ -165,6 +170,10 @@ smem_find_item_in_partition(uint16_t host_a, uint16_t host_b, uint32_t item_id, 
 extern int64_t annibale_tz_pas_shutdown(uint32_t pas_id, uint64_t *res1_out);
 
 static volatile bool mpss_pas_dtb_authed, mpss_pas_fw_authed, mpss_stopping;
+/* Lifecycle (annibale_modem_ssr.inc): running from READY until a crash is handled; crashed when err-fatal rose;
+ * offline when the crash handler left MPSS stopped; ssr_ack mirrors the remote's last RESTART_DONE. */
+static volatile bool mpss_running, mpss_crashed, mpss_offline;
+static bool mpss_smp2p_ssr_ack;
 
 static uint32_t
 smem_find_mpss_item(uint32_t item_id, uint32_t *size_out)
@@ -482,6 +491,20 @@ smp2p_mpss_read_slave(uint32_t *val_out, uint32_t *flags_out)
 	if (item.magic != SMP2P_MAGIC) {
 		return false;
 	}
+	/* qcom_smp2p_check_ssr() and qcom_smp2p_do_ssr_ack(): bytes 5..7 of the version word are the features. */
+	if (((item.version >> 8) & SMP2P_SSR_ACK) != 0 &&
+	    ((item.flags & SMP2P_FLAG_RESTART_DONE) != 0) != mpss_smp2p_ssr_ack) {
+		uint32_t ours_sz = 0, ours = smem_find_mpss_item(ITEM_SMP2P_MPSS_OURS, &ours_sz);
+
+		if (ours != 0 && ours_sz >= sizeof(item)) {
+			uint32_t flags = smem_rd(ours + 16u) & ~SMP2P_FLAG_RESTART_ACK;
+
+			mpss_smp2p_ssr_ack = !mpss_smp2p_ssr_ack;
+			smem_wr(ours + 16u, flags | (mpss_smp2p_ssr_ack ? SMP2P_FLAG_RESTART_ACK : 0u));
+			(void)smem_rd(ours + 16u);
+			ipcc_ring_mpss(IPCC_SIG_SMP2P);
+		}
+	}
 	for (unsigned i = 0; i < item.valid && i < 16u; i++) {
 		if (strncmp(item.entry[i].name, "slave-kernel", 16) == 0) {
 			if (val_out != NULL) {
@@ -762,6 +785,7 @@ modem_bringup_sequence(void)
 	mpss_pas_dtb_authed = false;
 	mpss_pas_fw_authed = false;
 	mpss_stopping = false;
+	mpss_running = false;
 	if (modem_boot_arg == 2) {
 		if (annibale_load_mdt_image("modem_dtb", MPSS_DTB_PAS_ID, MPSS_DTB_PAS_ID_ALT,
 		    MPSS_DTB_MEM_PHYS, MPSS_DTB_MEM_SIZE, &dtb_pas)) {
@@ -785,6 +809,8 @@ modem_bringup_sequence(void)
 	printf("annibale-modem: rails cx=%d mss=%d mx=%d aoss=%d ce0=%d cn0=%d sh0=%d mc0=%d\n",
 	    cx_ok ? 1 : 0, mss_ok ? 1 : 0, mx_ok ? 1 : 0, aoss_ok ? 1 : 0,
 	    ce0_ok ? 1 : 0, cn0_ok ? 1 : 0, sh0_ok ? 1 : 0, mc0_ok ? 1 : 0);
+	mpss_proxy_mss = mss_ok;
+	mpss_proxy_ce0 = ce0_ok;
 
 	uint64_t sup1 = 0, sup_dtb = 0, sup_fw = 0;
 	int64_t rc_sup1 = annibale_tz_pas_is_supported(1u, &sup1);
@@ -796,17 +822,21 @@ modem_bringup_sequence(void)
 	smp2p_mpss_init_ours();
 	mpss_glink_init_preboot();
 
-	uint64_t dsm1_res1 = 0, dsm2_res1 = 0;
-	/* sun_mpss_resource sets region_assign_shared=0: exclusive VMID_MSS_MSA ownership for DSM 1 & 2. */
-	int64_t dsm1_rc = annibale_tz_assign_mem(MPSS_DSM1_MEM_PHYS, MPSS_DSM1_MEM_SIZE,
-	    MPSS_VMID_MSA, false, &dsm1_res1);
-	int64_t dsm2_rc = annibale_tz_assign_mem(MPSS_DSM2_MEM_PHYS, MPSS_DSM2_MEM_SIZE,
-	    MPSS_VMID_MSA, false, &dsm2_res1);
-	printf("annibale-modem: HYP_ASSIGN(excl) dsm1=(%lld,%#llx) dsm2=(%lld,%#llx)\n",
-	    dsm1_rc, dsm1_res1, dsm2_rc, dsm2_res1);
-	if (dsm1_rc != 0 || dsm1_res1 != 0 || dsm2_rc != 0 || dsm2_res1 != 0) {
-		modem_log_tz_diag();
-		return;
+	/* Once per boot, as qcom_q6v5_pas.c assigns them at probe: a restart finds DSM 1 & 2 still with the MSA. */
+	if (!mpss_dsm_assigned) {
+		uint64_t dsm1_res1 = 0, dsm2_res1 = 0;
+		/* sun_mpss_resource sets region_assign_shared=0: exclusive VMID_MSS_MSA ownership for DSM 1 & 2. */
+		int64_t dsm1_rc = annibale_tz_assign_mem(MPSS_DSM1_MEM_PHYS, MPSS_DSM1_MEM_SIZE,
+		    MPSS_VMID_MSA, false, &dsm1_res1);
+		int64_t dsm2_rc = annibale_tz_assign_mem(MPSS_DSM2_MEM_PHYS, MPSS_DSM2_MEM_SIZE,
+		    MPSS_VMID_MSA, false, &dsm2_res1);
+		printf("annibale-modem: HYP_ASSIGN(excl) dsm1=(%lld,%#llx) dsm2=(%lld,%#llx)\n",
+		    dsm1_rc, dsm1_res1, dsm2_rc, dsm2_res1);
+		if (dsm1_rc != 0 || dsm1_res1 != 0 || dsm2_rc != 0 || dsm2_res1 != 0) {
+			modem_log_tz_diag();
+			return;
+		}
+		mpss_dsm_assigned = true;
 	}
 
 	if (!annibale_load_mdt_image("modem_dtb", MPSS_DTB_PAS_ID, MPSS_DTB_PAS_ID_ALT,
@@ -827,6 +857,10 @@ modem_bringup_sequence(void)
 		printf("annibale-modem: stage failed (dtb_ok=1 fw_ok=0)\n");
 		return;
 	}
+	/* Bits count when they rise (smp2p.c fires on changes): after a crash the item still holds the old value
+	 * until the restarted MPSS writes its own. */
+	uint32_t smp2p_prev = 0;
+	(void)smp2p_mpss_read_slave(&smp2p_prev, NULL);
 	uint64_t fw_res1 = 0;
 	int64_t fw_rc = annibale_tz_pas_auth_reset_detail(fw_pas, &fw_res1);
 	if (fw_rc == 0 && fw_res1 == 0) {
@@ -851,13 +885,17 @@ modem_bringup_sequence(void)
 					last_val = val;
 					last_flags = flags;
 				}
-				if ((val & SMP2P_MPSS_FATAL) != 0) {
+				uint32_t rose = val & ~smp2p_prev;
+				smp2p_prev = val;
+				if ((rose & SMP2P_MPSS_FATAL) != 0) {
 					mpss_fatal = true;
+					mpss_crashed = true;
 					modem_log_crash_reason();
 					break;
 				}
-				if ((val & SMP2P_MPSS_READY) != 0) {
+				if ((rose & SMP2P_MPSS_READY) != 0) {
 					mpss_ready = true;
+					mpss_running = true;
 					printf("annibale-modem: MPSS SMP2P slave-kernel READY in %u ms\n", ms);
 					break;
 				}
@@ -889,7 +927,7 @@ modem_worker_glink_tick(unsigned tick, bool *smp2p_seen, uint32_t *smp2p_val, ui
 	*newly_open_out = false;
 	*retry_hello_out = false;
 	*is_open_out = false;
-	if (smem_base == NULL || mpss_stopping) {
+	if (smem_base == NULL || mpss_stopping || mpss_offline) {
 		return;
 	}
 	if (tick % 4u == 0) {
@@ -899,8 +937,11 @@ modem_worker_glink_tick(unsigned tick, bool *smp2p_seen, uint32_t *smp2p_val, ui
 			if (*smp2p_seen || (sv & SMP2P_MPSS_FATAL) != 0 || (sv & SMP2P_MPSS_READY) != 0) {
 				printf("annibale-modem: SMP2P slave-kernel runtime val=%#x flags=%#x tick=%u\n",
 				    sv, sf, tick);
-				if ((sv & SMP2P_MPSS_FATAL) != 0) {
+				if ((sv & SMP2P_MPSS_FATAL) != 0 && (!*smp2p_seen || (*smp2p_val & SMP2P_MPSS_FATAL) == 0)) {
 					modem_log_crash_reason();
+					mpss_crashed = true;
+				} else if ((sv & (SMP2P_MPSS_FATAL | SMP2P_MPSS_READY)) == SMP2P_MPSS_READY) {
+					mpss_running = true;
 				}
 			}
 			*smp2p_seen = true;

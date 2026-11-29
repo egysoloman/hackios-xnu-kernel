@@ -4,7 +4,8 @@
 /*
  * The kernel's own QMI clients of the modem: the first queries once each service is online, the LOC
  * registration and the bounded LOC probe. With bb=1 CommCenter's clients own UIM, DMS, NAS, WDS and WMS
- * through the baseband bridge, and only LOC is asked here.
+ * through the baseband bridge: here only LOC is asked, and the operating mode is read (never set) once
+ * DMS is online and on each "poll" written to /dev/annibale-modem.
  *
  * Included by bsd/dev/annibale/annibale_modem.c, which polls it every 20 ticks under modem_lock.
  */
@@ -13,6 +14,10 @@ static void
 modem_qmi_poll_services(void)
 {
 	if (modem_bb_arg != 0) {
+		if (qmi_slots[SLOT_DMS].online && !qmi_slots[SLOT_DMS].queried &&
+		    modem_qmi_send(SLOT_DMS, QMI_DMS_GET_OPERATING_MODE, NULL, 0) == 0) {
+			qmi_slots[SLOT_DMS].queried = true;
+		}
 		goto loc;       /* the bridge's clients own these services */
 	}
 	if (qmi_slots[SLOT_UIM].online && !qmi_slots[SLOT_UIM].queried) {
