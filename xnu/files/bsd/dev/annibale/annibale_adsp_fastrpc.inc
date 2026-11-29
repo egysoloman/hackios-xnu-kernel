@@ -30,9 +30,9 @@
 
 enum adsp_fastrpc_stage {
 	FASTRPC_STAGE_IDLE = 0,
-	FASTRPC_STAGE_WAIT_INIT_STATIC,
-	FASTRPC_STAGE_WAIT_INIT_SNS,
 	FASTRPC_STAGE_WAIT_INIT_ROOT,
+	FASTRPC_STAGE_WAIT_REMOTECTL_OPEN,
+	FASTRPC_STAGE_WAIT_LISTENER_REGISTER,
 	FASTRPC_STAGE_WAIT_LISTENER_INIT2,
 	FASTRPC_STAGE_WAIT_LISTENER_NEXT2,
 	FASTRPC_STAGE_FAILED,
@@ -40,9 +40,9 @@ enum adsp_fastrpc_stage {
 
 enum adsp_fastrpc_tx_pending {
 	FASTRPC_TX_NONE = 0,
-	FASTRPC_TX_INIT_STATIC,
-	FASTRPC_TX_ATTACH_SNS,
 	FASTRPC_TX_ATTACH_ROOT,
+	FASTRPC_TX_REMOTECTL_OPEN,
+	FASTRPC_TX_LISTENER_REGISTER,
 	FASTRPC_TX_LISTENER_INIT2,
 	FASTRPC_TX_LISTENER_NEXT2,
 };
@@ -75,7 +75,6 @@ static uint32_t adsp_fastrpc_rx_head, adsp_fastrpc_rx_tail;
 static enum adsp_fastrpc_stage adsp_fastrpc_stage;
 static enum adsp_fastrpc_tx_pending adsp_fastrpc_pending_tx;
 static uint64_t adsp_fastrpc_pending_tx_since_us;
-static uint32_t adsp_fastrpc_active_pd = ADSP_FASTRPC_USER_PD;
 static uint32_t adsp_fastrpc_ctx_seq;
 static uint64_t adsp_fastrpc_inflight_ctx;
 static uint64_t adsp_fastrpc_inflight_sent_us;
@@ -85,6 +84,9 @@ static uint32_t adsp_fastrpc_intent_reqs;
 static uint32_t adsp_fastrpc_next2_out0_off;
 static uint32_t adsp_fastrpc_next2_out1_off;
 static uint32_t adsp_fastrpc_next2_out1_cap;
+static uint32_t adsp_fastrpc_open_out_off;
+static uint32_t adsp_fastrpc_open_err_off;
+static uint32_t adsp_fastrpc_listener_mod_handle;
 static uint32_t adsp_fastrpc_prev_rev_ctx;
 static int32_t  adsp_fastrpc_prev_rev_rc;
 static uint32_t adsp_fastrpc_prev_outbufs_len;
@@ -101,6 +103,20 @@ static uint64_t adsp_fastrpc_now_us(void) { return now_us(); }
 static void adsp_fastrpc_svc_lock(void) { lck_mtx_lock(&adsp_fastrpc_svc_mtx); }
 static void adsp_fastrpc_svc_unlock(void) { lck_mtx_unlock(&adsp_fastrpc_svc_mtx); }
 #endif
+
+static void
+adsp_fastrpc_stop(const char *why)
+{
+	static const char *const stage_names[] = {
+		"idle", "INIT_ATTACH(root)", "remotectl_open", "listener_register",
+		"listener_init2", "listener_next2", "failed",
+	};
+	uint32_t st = (uint32_t)adsp_fastrpc_stage;
+
+	say("fastrpc: bringup stopped at %s: %s\n",
+	    st < sizeof(stage_names) / sizeof(stage_names[0]) ? stage_names[st] : "?", why);
+	adsp_fastrpc_stage = FASTRPC_STAGE_FAILED;
+}
 
 static void
 adsp_fastrpc_queue_intents(uint16_t cid)
@@ -142,7 +158,6 @@ adsp_fastrpc_reset(void)
 	adsp_fastrpc_stage = FASTRPC_STAGE_IDLE;
 	adsp_fastrpc_pending_tx = FASTRPC_TX_NONE;
 	adsp_fastrpc_pending_tx_since_us = 0;
-	adsp_fastrpc_active_pd = ADSP_FASTRPC_USER_PD;
 	adsp_fastrpc_ctx_seq = 0;
 	adsp_fastrpc_inflight_ctx = 0;
 	adsp_fastrpc_inflight_sent_us = 0;
@@ -152,6 +167,9 @@ adsp_fastrpc_reset(void)
 	adsp_fastrpc_next2_out0_off = 0;
 	adsp_fastrpc_next2_out1_off = 0;
 	adsp_fastrpc_next2_out1_cap = 0;
+	adsp_fastrpc_open_out_off = 0;
+	adsp_fastrpc_open_err_off = 0;
+	adsp_fastrpc_listener_mod_handle = 0;
 	adsp_fastrpc_prev_rev_ctx = 0;
 	adsp_fastrpc_prev_rev_rc = 0;
 	adsp_fastrpc_prev_outbufs_len = 0;
@@ -274,13 +292,21 @@ adsp_fastrpc_tx_send(const void *data, uint32_t length)
 	return true;
 }
 
+/*
+ * Every invoke carries the metadata page built by adsp_fastrpc_build_invoke(), also with zero
+ * scalars: Linux fastrpc_internal_invoke() always runs fastrpc_get_args(), so msg.addr is never 0.
+ * The root PD relies on it for the listener handles: with addr 0 it takes the no-argument path
+ * (adsp.b09 0xf0261134) and, for handle 3 or 7 (0xf02612e4), calls
+ * fastrpc_invalidate_input_buffers() with a NULL argument array, which returns
+ * 0x8000040e (AEE_EBADPARM, 0xf0260e44 -> 0xf0260ecc) before mod_table_invoke is reached.
+ */
 static bool
 adsp_fastrpc_send_invoke(uint32_t pd, uint32_t handle, uint32_t sc, uint32_t pkt_size)
 {
 	struct fastrpc_wire_msg msg;
 	uint64_t seq = ++adsp_fastrpc_ctx_seq;
 	uint64_t ctx = (seq << 16) | 0x0100ULL | (uint64_t)(pd & 0xffu);
-	uint64_t sid_hi = adsp_fastrpc_sid_hi(pd);
+	uint64_t sid_hi = ADSP_FASTRPC_SID_HI;
 
 	memset(&msg, 0, sizeof(msg));
 	msg.client_id = ADSP_FASTRPC_CLIENT_ID;
@@ -288,8 +314,8 @@ adsp_fastrpc_send_invoke(uint32_t pd, uint32_t handle, uint32_t sc, uint32_t pkt
 	msg.ctx = ctx;
 	msg.handle = handle;
 	msg.sc = sc;
-	msg.addr = pkt_size > 0 ? (sid_hi | adsp_fastrpc_buf_pa) : 0ULL;
-	msg.size = pkt_size > 0 ? adsp_fastrpc_align_up(pkt_size, ADSP_FASTRPC_PAGE_SIZE) : 0ULL;
+	msg.addr = sid_hi | adsp_fastrpc_buf_pa;
+	msg.size = adsp_fastrpc_align_up(pkt_size, ADSP_FASTRPC_PAGE_SIZE);
 
 	if (!adsp_fastrpc_tx_send(&msg, sizeof(msg))) {
 		return false;
@@ -395,51 +421,76 @@ adsp_fastrpc_rx_has_space(void)
 	return !adsp_fastrpc_rx_ring[adsp_fastrpc_rx_tail].used;
 }
 
-static bool
-adsp_fastrpc_send_init_static(void)
-{
-	static const char pd_name[] = "sensorspd";
-	struct fastrpc_init_create_static_inbuf inbuf = { ADSP_FASTRPC_CLIENT_ID, sizeof(pd_name), 1u };
-	struct fastrpc_phy_page heap_pg = { adsp_fastrpc_heap_pa, ADSP_FASTRPC_HEAP_SIZE };
-	struct adsp_fastrpc_host_arg args[3] = {
-		{ &inbuf, NULL, sizeof(inbuf) },
-		{ pd_name, NULL, sizeof(pd_name) },
-		{ &heap_pg, NULL, sizeof(heap_pg) },
-	};
-	uint32_t sc = ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_RMID_INIT_CREATE_STATIC, 3, 0);
-	uint32_t pkt_sz = 0;
-
-	if (!adsp_fastrpc_build_invoke(ADSP_FASTRPC_USER_PD, sc, args, NULL, &pkt_sz)) {
-		return false;
-	}
-	if (!adsp_fastrpc_send_invoke(ADSP_FASTRPC_USER_PD, ADSP_FASTRPC_INIT_HANDLE, sc, pkt_sz)) {
-		return false;
-	}
-	adsp_fastrpc_init_attempts++;
-	adsp_fastrpc_stage = FASTRPC_STAGE_WAIT_INIT_STATIC;
-	return true;
-}
-
 /*
- * Matches Linux drivers/misc/fastrpc.c fastrpc_init_attach(): both ROOT_PD (0)
- * and SENSORS_PD (2) invoke RMID_INIT_ATTACH (0) with SCALARS(0, 1, 0) and
- * 4-byte pidA = client_id (RMID 10 is INIT_MEM_MAP, not attach).
+ * Matches Linux drivers/misc/fastrpc.c fastrpc_init_attach(): ROOT_PD (0) invokes
+ * RMID_INIT_ATTACH (0) with SCALARS(0, 1, 0) and 4-byte pidA = client_id
+ * (RMID 10 is INIT_MEM_MAP, not attach).
  */
 static bool
-adsp_fastrpc_send_attach(uint32_t pd, enum adsp_fastrpc_stage next_stage)
+adsp_fastrpc_send_attach_root(void)
 {
 	int32_t pid_a = ADSP_FASTRPC_CLIENT_ID;
 	struct adsp_fastrpc_host_arg arg = { &pid_a, NULL, sizeof(pid_a) };
 	uint32_t sc = ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_RMID_INIT_ATTACH, 1, 0);
 	uint32_t pkt_sz = 0;
 
-	if (!adsp_fastrpc_build_invoke(pd, sc, &arg, NULL, &pkt_sz)) {
+	if (!adsp_fastrpc_build_invoke(sc, &arg, NULL, &pkt_sz)) {
 		return false;
 	}
-	if (!adsp_fastrpc_send_invoke(pd, ADSP_FASTRPC_INIT_HANDLE, sc, pkt_sz)) {
+	if (!adsp_fastrpc_send_invoke(ADSP_FASTRPC_ROOT_PD, ADSP_FASTRPC_INIT_HANDLE, sc, pkt_sz)) {
 		return false;
 	}
-	adsp_fastrpc_stage = next_stage;
+	adsp_fastrpc_init_attempts++;
+	adsp_fastrpc_stage = FASTRPC_STAGE_WAIT_INIT_ROOT;
+	return true;
+}
+
+/*
+ * remotectl_open(name, &handle, dlerr, dlerrlen, &dlerr_code): in[0] = {namelen, dlerrlen},
+ * in[1] = name, out[0] = {handle, dlerr_code}, out[1] = dlerror text (quic/fastrpc
+ * remotectl_stub.c; adsp.b09 remotectl skel 0xf0288484 checks exactly 2 in / 2 out and those
+ * lengths, and writes out[0] only when mod_table_open returns 0).
+ */
+static bool
+adsp_fastrpc_send_remotectl_open(void)
+{
+	static const char mod_name[] = ADSP_FASTRPC_LISTENER_MOD;
+	uint32_t prim_in[2] = { (uint32_t)sizeof(mod_name), ADSP_FASTRPC_DLERR_MAX };
+	struct adsp_fastrpc_host_arg args[4] = {
+		{ prim_in, NULL, sizeof(prim_in) },
+		{ mod_name, NULL, sizeof(mod_name) },
+		{ NULL, NULL, 8u },
+		{ NULL, NULL, ADSP_FASTRPC_DLERR_MAX },
+	};
+	uint32_t offs[4] = { 0, 0, 0, 0 };
+	uint32_t sc = ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_REMOTECTL_OPEN, 2, 2);
+	uint32_t pkt_sz = 0;
+
+	if (!adsp_fastrpc_build_invoke(sc, args, offs, &pkt_sz)) {
+		return false;
+	}
+	adsp_fastrpc_open_out_off = offs[2];
+	adsp_fastrpc_open_err_off = offs[3];
+	if (!adsp_fastrpc_send_invoke(ADSP_FASTRPC_ROOT_PD, ADSP_FASTRPC_REMOTECTL_HANDLE, sc, pkt_sz)) {
+		return false;
+	}
+	adsp_fastrpc_stage = FASTRPC_STAGE_WAIT_REMOTECTL_OPEN;
+	return true;
+}
+
+static bool
+adsp_fastrpc_send_listener_register(void)
+{
+	uint32_t sc = ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_LISTENER_REGISTER, 0, 0);
+	uint32_t pkt_sz = 0;
+
+	if (adsp_fastrpc_listener_mod_handle == 0 || !adsp_fastrpc_build_invoke(sc, NULL, NULL, &pkt_sz)) {
+		return false;
+	}
+	if (!adsp_fastrpc_send_invoke(ADSP_FASTRPC_ROOT_PD, adsp_fastrpc_listener_mod_handle, sc, pkt_sz)) {
+		return false;
+	}
+	adsp_fastrpc_stage = FASTRPC_STAGE_WAIT_LISTENER_REGISTER;
 	return true;
 }
 
@@ -447,7 +498,10 @@ static bool
 adsp_fastrpc_send_listener_init2(void)
 {
 	uint32_t sc = ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_LISTENER_INIT2, 0, 0);
-	if (!adsp_fastrpc_send_invoke(adsp_fastrpc_active_pd, ADSP_FASTRPC_LISTENER_HANDLE, sc, 0u)) {
+	uint32_t pkt_sz = 0;
+
+	if (!adsp_fastrpc_build_invoke(sc, NULL, NULL, &pkt_sz) ||
+	    !adsp_fastrpc_send_invoke(ADSP_FASTRPC_ROOT_PD, ADSP_FASTRPC_LISTENER_HANDLE, sc, pkt_sz)) {
 		return false;
 	}
 	adsp_fastrpc_stage = FASTRPC_STAGE_WAIT_LISTENER_INIT2;
@@ -474,13 +528,13 @@ adsp_fastrpc_send_listener_next2(void)
 	uint32_t sc = ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_LISTENER_NEXT2, 2, 2);
 	uint32_t pkt_sz = 0;
 
-	if (!adsp_fastrpc_build_invoke(adsp_fastrpc_active_pd, sc, args, offs, &pkt_sz)) {
+	if (!adsp_fastrpc_build_invoke(sc, args, offs, &pkt_sz)) {
 		return false;
 	}
 	adsp_fastrpc_next2_out0_off = offs[2];
 	adsp_fastrpc_next2_out1_off = offs[3];
 	adsp_fastrpc_next2_out1_cap = cap;
-	if (!adsp_fastrpc_send_invoke(adsp_fastrpc_active_pd, ADSP_FASTRPC_LISTENER_HANDLE, sc, pkt_sz)) {
+	if (!adsp_fastrpc_send_invoke(ADSP_FASTRPC_ROOT_PD, ADSP_FASTRPC_LISTENER_HANDLE, sc, pkt_sz)) {
 		return false;
 	}
 	adsp_fastrpc_stage = FASTRPC_STAGE_WAIT_LISTENER_NEXT2;
@@ -493,14 +547,14 @@ adsp_fastrpc_flush_pending_tx(void)
 	bool ok = false;
 
 	switch (adsp_fastrpc_pending_tx) {
-	case FASTRPC_TX_INIT_STATIC:
-		ok = adsp_fastrpc_send_init_static();
-		break;
-	case FASTRPC_TX_ATTACH_SNS:
-		ok = adsp_fastrpc_send_attach(ADSP_FASTRPC_SENSORS_PD, FASTRPC_STAGE_WAIT_INIT_SNS);
-		break;
 	case FASTRPC_TX_ATTACH_ROOT:
-		ok = adsp_fastrpc_send_attach(ADSP_FASTRPC_ROOT_PD, FASTRPC_STAGE_WAIT_INIT_ROOT);
+		ok = adsp_fastrpc_send_attach_root();
+		break;
+	case FASTRPC_TX_REMOTECTL_OPEN:
+		ok = adsp_fastrpc_send_remotectl_open();
+		break;
+	case FASTRPC_TX_LISTENER_REGISTER:
+		ok = adsp_fastrpc_send_listener_register();
 		break;
 	case FASTRPC_TX_LISTENER_INIT2:
 		ok = adsp_fastrpc_send_listener_init2();
@@ -532,27 +586,34 @@ adsp_fastrpc_handle_rsp(const struct fastrpc_wire_rsp *rsp)
 		return;
 	}
 	adsp_fastrpc_inflight_ctx = 0;
-	if (adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_STATIC) {
-		say("fastrpc: INIT_CREATE_STATIC(sensorspd) -> retval=%d (%#x)\n",
-		    rsp->retval, (uint32_t)rsp->retval);
-		if (rsp->retval == 0) {
-			adsp_fastrpc_active_pd = ADSP_FASTRPC_USER_PD;
-			adsp_fastrpc_queue_tx(FASTRPC_TX_LISTENER_INIT2);
-		} else {
-			adsp_fastrpc_queue_tx(FASTRPC_TX_ATTACH_SNS);
-		}
-	} else if (adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_SNS) {
-		say("fastrpc: INIT_ATTACH_SNS -> retval=%d (%#x)\n", rsp->retval, (uint32_t)rsp->retval);
-		if (rsp->retval == 0) {
-			adsp_fastrpc_active_pd = ADSP_FASTRPC_SENSORS_PD;
-			adsp_fastrpc_queue_tx(FASTRPC_TX_LISTENER_INIT2);
-		} else {
-			adsp_fastrpc_queue_tx(FASTRPC_TX_ATTACH_ROOT);
-		}
-	} else if (adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_ROOT) {
+	if (adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_ROOT) {
 		say("fastrpc: INIT_ATTACH(root) -> retval=%d (%#x)\n", rsp->retval, (uint32_t)rsp->retval);
 		if (rsp->retval == 0) {
-			adsp_fastrpc_active_pd = ADSP_FASTRPC_ROOT_PD;
+			adsp_fastrpc_queue_tx(FASTRPC_TX_REMOTECTL_OPEN);
+		} else {
+			adsp_fastrpc_stage = FASTRPC_STAGE_FAILED;
+		}
+	} else if (adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_REMOTECTL_OPEN) {
+		uint8_t *base = (uint8_t *)(uintptr_t)adsp_fastrpc_buf_va;
+		uint32_t out0[2] = { 0, 0 };
+
+		adsp_fastrpc_cache_clean(adsp_fastrpc_buf_va, ADSP_FASTRPC_INVOKE_BUF_SZ);
+		memcpy(out0, base + adsp_fastrpc_open_out_off, sizeof(out0));
+		base[adsp_fastrpc_open_err_off + ADSP_FASTRPC_DLERR_MAX - 1u] = '\0';
+		say("fastrpc: remotectl_open(%s) -> retval=%d (%#x) handle=%#x dlerr=%d (%#x) '%.96s'\n",
+		    ADSP_FASTRPC_LISTENER_MOD, rsp->retval, (uint32_t)rsp->retval, out0[0],
+		    (int32_t)out0[1], out0[1], (const char *)(base + adsp_fastrpc_open_err_off));
+		if (rsp->retval == 0 && out0[1] == 0 && out0[0] != 0) {
+			adsp_fastrpc_listener_mod_handle = out0[0];
+			adsp_fastrpc_queue_tx(FASTRPC_TX_LISTENER_REGISTER);
+		} else {
+			/* Handle 0 is remotectl itself; register (mid 2) there would hit remotectl_grow_heap. */
+			adsp_fastrpc_stop("no module handle, listener register not sent");
+		}
+	} else if (adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_LISTENER_REGISTER) {
+		say("fastrpc: adsp_default_listener_register (handle %#x) -> retval=%d (%#x)\n",
+		    adsp_fastrpc_listener_mod_handle, rsp->retval, (uint32_t)rsp->retval);
+		if (rsp->retval == 0) {
 			adsp_fastrpc_queue_tx(FASTRPC_TX_LISTENER_INIT2);
 		} else {
 			adsp_fastrpc_stage = FASTRPC_STAGE_FAILED;
@@ -685,18 +746,18 @@ adsp_fastrpc_service(void)
 			adsp_fastrpc_svc_unlock();
 			return;
 		}
-		adsp_fastrpc_queue_tx(FASTRPC_TX_INIT_STATIC);
-	} else if ((adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_STATIC ||
-	    adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_SNS ||
-	    adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_ROOT) && adsp_fastrpc_inflight_ctx != 0 &&
+		adsp_fastrpc_queue_tx(FASTRPC_TX_ATTACH_ROOT);
+	} else if (adsp_fastrpc_inflight_ctx != 0 && adsp_fastrpc_stage != FASTRPC_STAGE_WAIT_LISTENER_NEXT2 &&
 	    adsp_fastrpc_now_us() - adsp_fastrpc_inflight_sent_us >= ADSP_FASTRPC_CTX_TIMEOUT_US) {
+		/* adsp_listener_next2 legitimately blocks in the DSP until a reverse request arrives. */
 		adsp_fastrpc_inflight_ctx = 0;
-		if (adsp_fastrpc_init_attempts < ADSP_FASTRPC_INIT_RETRIES) {
+		if (adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_ROOT &&
+		    adsp_fastrpc_init_attempts < ADSP_FASTRPC_INIT_RETRIES) {
 			say("fastrpc: init timeout, retrying (%u/%u)\n",
 			    adsp_fastrpc_init_attempts, ADSP_FASTRPC_INIT_RETRIES);
-			adsp_fastrpc_queue_tx(FASTRPC_TX_INIT_STATIC);
+			adsp_fastrpc_queue_tx(FASTRPC_TX_ATTACH_ROOT);
 		} else {
-			adsp_fastrpc_stage = FASTRPC_STAGE_FAILED;
+			adsp_fastrpc_stop("no response from DSP");
 		}
 	}
 	adsp_fastrpc_svc_unlock();

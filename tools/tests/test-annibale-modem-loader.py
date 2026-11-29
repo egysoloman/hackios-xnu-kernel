@@ -404,6 +404,8 @@ static int64_t host_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t 
 
 /* Modem init modem=0 harness */
 static uint32_t modem_boot_arg;
+static uint32_t modem_bb_arg;
+static void annibale_bb_start(void) {{ }}
 static bool modem_inited, worker_started;
 static int modem_cdevsw;
 static bool annibale_platform_is_annibale(void) {{ return true; }}

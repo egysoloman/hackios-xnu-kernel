@@ -6,11 +6,20 @@
  *
  * Matches Linux drivers/misc/fastrpc.c and Qualcomm apps_std.idl / adsp_listener.idl:
  *   - struct fastrpc_msg (40 bytes) & struct fastrpc_invoke_rsp (16 bytes)
- *   - FASTRPC_INIT_HANDLE (1), _const_adsp_listener_handle (3)
- *   - FASTRPC_RMID_INIT_CREATE_STATIC (8), FASTRPC_RMID_INIT_ATTACH (0)
+ *   - FASTRPC_INIT_HANDLE (1), remotectl handle (0), _const_adsp_listener_handle (3)
+ *   - FASTRPC_RMID_INIT_ATTACH (0)
+ *   - remotectl_open (mid 0, 2 in / 2 out) and adsp_default_listener1 register (mid 2, no args)
  *   - adsp_listener_init2 (mid 3), adsp_listener_next2 (mid 4), adsp_listener_get_in_bufs2 (mid 5)
- *   - Sensor file resolution aligned with /vendor/etc/sensors/config/ and
- *     /mnt/vendor/persist/sensors/registry/, logging missing files and returning ENOENT.
+ *   - Sensor file resolution aligned with /vendor/etc/sensors/config/, /odm/etc/sensors/config/
+ *     and /mnt/vendor/persist/sensors/registry/, logging missing files and returning ENOENT.
+ *
+ * The ADSP image (LPAIDSP.HT.1.1-01119-PAKALA-1) registers fastrpc static PDs only for the
+ * "audio_process" and "ois_process" subdomains (adsp.b09 VA 0xf0279e10: strncmp against
+ * "audio_process"/"ois_process", then insert "audiopd"/"oispd"), so INIT_CREATE_STATIC
+ * ("sensorspd") and INIT_ATTACH on SENSORS_PD can never resolve on this target: the DSP
+ * answered 0x80000484 and 0x80000410 (AEE_EBADITEM) respectively. The sensors PD (qsh_process /
+ * "sensor_pd", adsp.b25 sensor_img) therefore has no HLOS-attachable fastrpc session; its file
+ * service has to arrive through the root PD listener below.
  */
 
 #define ADSP_FASTRPC_ALIGN          128u
@@ -19,6 +28,7 @@
 #define ADSP_FASTRPC_FDLIST_MAX     16u
 #define ADSP_FASTRPC_CRCLIST_MAX    64u
 
+#define ADSP_FASTRPC_REMOTECTL_HANDLE 0u
 #define ADSP_FASTRPC_INIT_HANDLE    1u
 #define ADSP_FASTRPC_LISTENER_HANDLE 3u
 #define ADSP_FASTRPC_REV_REMOTECTL  0u
@@ -26,15 +36,33 @@
 #define ADSP_FASTRPC_REV_ADSPMSGD   0x11u
 
 #define ADSP_FASTRPC_RMID_INIT_ATTACH        0u
-#define ADSP_FASTRPC_RMID_INIT_CREATE_STATIC 8u
+#define ADSP_FASTRPC_REMOTECTL_OPEN          0u
+#define ADSP_FASTRPC_LISTENER_REGISTER       2u
 #define ADSP_FASTRPC_LISTENER_INIT2          3u
 #define ADSP_FASTRPC_LISTENER_NEXT2          4u
 #define ADSP_FASTRPC_LISTENER_GET_IN_BUFS2   5u
 
+/*
+ * The root PD registers the adsp_default_listener1 skel (handle_invoke, 0xf0274540) in its static
+ * module table under this exact URI only (adsp.b09 0xf02728b0 -> mod_table_register_static1
+ * 0xf027e488). remotectl_open -> mod_table_open (0xf027e664) tries the static overrides, then
+ * dlopen (URI file part, or "lib<name>_skel.so" for a bare name), then the static table; the
+ * static lookup matches the string verbatim or, failing that, the canonical form of a parsed URI,
+ * and parse_uri (0xf0282310) rejects names without "file://". A bare module name therefore never
+ * resolves while no HLOS listener can serve dlopen: the DSP returns retval 0 with handle 0 and the
+ * dlopen error code in out[0][1]. Upstream adsprpcd opens the same adsp_default_listener1_URI
+ * (quic/fastrpc src/adsp_default_listener.c).
+ * Method 2 of the opened handle runs adsp_default_listener_register() (fastrpc_kprocess.c:881,
+ * 0xf0271524), which spawns the DSP listener thread; only that thread registers static handle 3
+ * ("adsp_listener", 0xf027c040) and marks the listener live.
+ */
+#define ADSP_FASTRPC_LISTENER_MOD \
+	"file:///libadsp_default_listener1_skel.so?adsp_default_listener1_skel_handle_invoke&_modver=1.0"
+#define ADSP_FASTRPC_DLERR_MAX      128u
+
+/* fastrpc_msg.ctx carries the target PD type in its low nibble (Linux fastrpc_invoke_send()). */
 #define ADSP_FASTRPC_CLIENT_ID      1
 #define ADSP_FASTRPC_ROOT_PD        0u
-#define ADSP_FASTRPC_USER_PD        1u
-#define ADSP_FASTRPC_SENSORS_PD     2u
 
 #define ADSP_FASTRPC_HEAP_SIZE      0x00c00000u /* 12 MiB, annibale.dts adsp_mem_heap */
 #define ADSP_FASTRPC_INVOKE_BUF_SZ  0x00010000u /* 64 KiB invoke + reverse-RPC staging */
@@ -87,6 +115,11 @@ struct fastrpc_wire_msg {
 	uint64_t size;
 };
 
+/*
+ * Leading 16 bytes of the reply. The root PD sends the 24-byte msm smq_invoke_rspv2
+ * (ctx, retval, flags, early_wake_time, version); output arguments stay in the shared invoke
+ * buffer and never travel inline (Linux fastrpc_put_args() copies them from rpra[i].buf.pv).
+ */
 struct fastrpc_wire_rsp {
 	uint64_t ctx;
 	int32_t  retval;
@@ -106,12 +139,6 @@ struct fastrpc_invoke_buf {
 struct fastrpc_phy_page {
 	uint64_t addr;
 	uint64_t size;
-};
-
-struct fastrpc_init_create_static_inbuf {
-	int32_t  client_id;
-	uint32_t namelen;
-	uint32_t pageslen;
 };
 
 struct apps_std_stat_wire {
@@ -435,14 +462,8 @@ adsp_fastrpc_align_up(uint32_t v, uint32_t align)
 	return (v + align - 1u) & ~(align - 1u);
 }
 
-static inline uint64_t
-adsp_fastrpc_sid_hi(uint32_t pd)
-{
-	return (pd == ADSP_FASTRPC_SENSORS_PD) ? 0ULL : ((uint64_t)ADSP_FASTRPC_COMPUTE_SID << 32);
-}
-
 static bool
-adsp_fastrpc_build_invoke(uint32_t pd, uint32_t sc, const struct adsp_fastrpc_host_arg *args,
+adsp_fastrpc_build_invoke(uint32_t sc, const struct adsp_fastrpc_host_arg *args,
     uint32_t *out_offsets, uint32_t *pkt_size_out)
 {
 	uint32_t nscalars = ADSP_SC_INBUFS(sc) + ADSP_SC_OUTBUFS(sc) +
@@ -480,7 +501,7 @@ adsp_fastrpc_build_invoke(uint32_t pd, uint32_t sc, const struct adsp_fastrpc_ho
 	struct fastrpc_remote_buf *rpra = (struct fastrpc_remote_buf *)(uintptr_t)adsp_fastrpc_buf_va;
 	struct fastrpc_invoke_buf *list = (struct fastrpc_invoke_buf *)(void *)(rpra + nscalars);
 	struct fastrpc_phy_page *pages = (struct fastrpc_phy_page *)(void *)(list + nscalars);
-	uint64_t sid_hi = adsp_fastrpc_sid_hi(pd);
+	uint64_t sid_hi = ADSP_FASTRPC_SID_HI;
 
 	for (uint32_t i = 0; i < nbufs; i++) {
 		uint32_t len = args[i].len;
@@ -531,7 +552,8 @@ adsp_fastrpc_try_sensor_candidates(const char *rel, const uint8_t **data_out, ui
 		"", "sensors/", "sensors/registry/", "sensors/registry/registry/",
 	};
 	static const char *const vfs_prefixes[] = {
-		"/vendor/etc/sensors/config/", "/mnt/vendor/persist/sensors/registry/",
+		"/vendor/etc/sensors/config/", "/odm/etc/sensors/config/",
+		"/mnt/vendor/persist/sensors/registry/",
 		"/mnt/vendor/persist/sensors/registry/registry/", "/vendor/etc/sensors/",
 		"/fw/sensors/", "/fw/sensors/registry/", "/fw/sensors/registry/registry/",
 		"/annibale/fw/sensors/", "/annibale/fw/sensors/registry/",
@@ -567,8 +589,10 @@ adsp_fastrpc_lookup_sensor_file(const char *req_name, const uint8_t **data_out, 
 	const char *rel = req_name;
 	static const char *const strip_prefixes[] = {
 		"/vendor/etc/sensors/config/",
+		"/odm/etc/sensors/config/",
 		"/mnt/vendor/persist/sensors/registry/",
 		"/vendor/etc/sensors/",
+		"/odm/etc/sensors/",
 		"/persist/sensors/registry/",
 	};
 	for (uint32_t i = 0; i < sizeof(strip_prefixes) / sizeof(strip_prefixes[0]); i++) {

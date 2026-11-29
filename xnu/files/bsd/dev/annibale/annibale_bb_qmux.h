@@ -1,0 +1,516 @@
+/*
+ * QMUX on the qmux1 and qmux2 channels of Apple's PCIe baseband interface, carried to the MPSS's QMI services over QRTR.
+ * Portable: no kernel headers and no allocation. iokit/Kernel/AnnibaleBaseband.cpp and the host test
+ * tools/tests/test-annibale-bb-bridge.py include it.
+ *
+ * CommCenter's baseband manager (libBasebandManager, QMITransportService) speaks QMUX to what it takes for a Qualcomm modem on
+ * PCIe. The frame is the standard one:
+ *   byte 0     I/F type, 1
+ *   bytes 1-2  length, little endian, counted from byte 1 to the end of the frame
+ *   byte 3     control flags: 0x00 from the host, 0x80 from the modem
+ *   byte 4     service type; byte 5 client id
+ *   then the SDU.
+ * For CTL (service 0) the SDU header is flags (0 request, 1 response, 2 indication), an 8-bit transaction, message id and TLV
+ * length. For every other service it is flags (0 request, 2 response, 4 indication), a 16-bit transaction, message id and TLV
+ * length: the header QMI has on QRTR. A request goes to the modem as the frame minus its six bytes, and a modem message comes
+ * back with six bytes put in front.
+ *
+ * QRTR has no client ids; a QMI service tells its clients apart by (node, port). Every QMUX client therefore gets a QRTR port of
+ * its own. Releasing the client closes that port, and the router's DEL_CLIENT makes the service drop the client's state.
+ *
+ * CTL is answered here. iOS 26's QMI parser (libQMIParserDynamic) knows GetClientId, ReleaseClientId, RevokeClientId
+ * (indication), SetDataFormat, Sync, SetPowerSaveMode and ConfigPowerSaveMode(Ext). The power-save requests configure which
+ * indications a sleeping host wants; the MPSS here does not sleep behind a PCIe link, so they are answered with success and
+ * counted.
+ *
+ * Apple's private services (0xe1 AUDIO to 0xea, numbers from libQMIParserDynamic's service-name table) do not exist on this
+ * modem. Their clients get an id like any other; their requests come back to the caller as BBQ_PRIVATE.
+ */
+#ifndef ANNIBALE_BB_QMUX_H
+#define ANNIBALE_BB_QMUX_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+#define BBQ_NULL nullptr
+#else
+#define BBQ_NULL ((void *)0)
+#endif
+
+#define BBQ_IF_TYPE             0x01u
+#define BBQ_HDR                 6u      /* I/F type, length (2), control flags, service, client id */
+#define BBQ_FLAG_MODEM          0x80u
+#define BBQ_CTL_HDR             6u      /* flags, transaction (1), message (2), TLV length (2) */
+#define BBQ_SDU_HDR             7u      /* flags, transaction (2), message (2), TLV length (2) */
+#define BBQ_CTL_RESPONSE        0x01u
+#define BBQ_CTL_INDICATION      0x02u
+#define BBQ_REQUEST             0x00u
+#define BBQ_RESPONSE            0x02u
+#define BBQ_INDICATION          0x04u
+
+#define BBQ_CTL_GET_CLIENT_ID   0x0022u
+#define BBQ_CTL_RELEASE_CLIENT_ID 0x0023u
+#define BBQ_CTL_REVOKE_CLIENT_ID 0x0024u
+#define BBQ_CTL_SET_DATA_FORMAT 0x0026u
+#define BBQ_CTL_SYNC            0x0027u
+
+/* QMI protocol errors (libqmi qmi-errors.h) */
+#define BBQ_ERR_MALFORMED       0x0001u
+#define BBQ_ERR_CLIENT_IDS_EXHAUSTED 0x0005u
+#define BBQ_ERR_INVALID_CLIENT_ID 0x0007u
+#define BBQ_ERR_MISSING_ARGUMENT 0x0011u
+#define BBQ_ERR_INVALID_SERVICE_TYPE 0x001fu
+#define BBQ_ERR_NOT_SUPPORTED   0x005eu
+
+#define BBQ_CHANNELS            2u      /* 0: qmux1, 1: qmux2 */
+#define BBQ_MAX_CLIENTS         64u
+
+static inline int
+bbq_private_service(uint32_t service)
+{
+	return service >= 0xe1u && service <= 0xeau;
+}
+
+enum bbq_state { BBQ_FREE = 0, BBQ_OPEN, BBQ_CLOSING };
+
+struct bbq_client {
+	uint8_t state, channel, service, cid;
+	uint8_t private_service;
+	uint32_t node, port;                    /* the service's server, taken when the client was made */
+};
+
+/* Where the server of `service` is: 1 and node:port, or 0. Called with whatever lock the caller holds around bbq_host(). */
+typedef int (*bbq_find_server_t)(void *context, uint32_t service, uint32_t *node, uint32_t *port);
+
+struct bbq_bridge {
+	struct bbq_client client[BBQ_MAX_CLIENTS];
+	uint8_t last_cid[BBQ_CHANNELS][256];
+	bbq_find_server_t find_server;
+	void *context;
+	uint32_t dropped, ctl_accepted, private_requests, last_ctl;
+};
+
+enum bbq_action {
+	BBQ_DROP,       /* nothing to send; counted in `dropped` */
+	BBQ_REPLY,      /* `out` holds `len` bytes: one QMUX frame for `channel` */
+	BBQ_FORWARD,    /* send `len` bytes from frame + BBQ_HDR from the port of client `slot` to node:port */
+	BBQ_PRIVATE,    /* a request of `len` bytes at frame + BBQ_HDR to a private service; answer it with bbq_private_message() */
+};
+
+struct bbq_result {
+	enum bbq_action action;
+	uint32_t len, node, port;
+	int slot;                               /* the client concerned, -1 if none */
+	uint8_t channel, service, cid;
+	uint16_t message;
+};
+
+static inline uint32_t bbq_rd16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
+static inline void bbq_wr16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+
+static inline void
+bbq_init(struct bbq_bridge *b, bbq_find_server_t find_server, void *context)
+{
+	__builtin_memset(b, 0, sizeof(*b));
+	b->find_server = find_server;
+	b->context = context;
+}
+
+static inline struct bbq_result
+bbq_result_none(uint32_t channel)
+{
+	struct bbq_result r;
+	__builtin_memset(&r, 0, sizeof(r));
+	r.action = BBQ_DROP;
+	r.slot = -1;
+	r.channel = (uint8_t)channel;
+	return r;
+}
+
+/* The TLV `type` in a TLV area: its value and length, or 0 (also when the area does not parse). */
+static inline const uint8_t *
+bbq_tlv(const uint8_t *p, uint32_t n, uint32_t type, uint32_t *len)
+{
+	while (n >= 3u) {
+		uint32_t l = bbq_rd16(p + 1);
+		if (3u + l > n) {
+			return BBQ_NULL;
+		}
+		if (p[0] == type) {
+			*len = l;
+			return p + 3;
+		}
+		p += 3u + l;
+		n -= 3u + l;
+	}
+	return BBQ_NULL;
+}
+
+static inline uint32_t
+bbq_frame_header(uint8_t *out, uint32_t sdu_len, uint32_t service, uint32_t cid)
+{
+	out[0] = BBQ_IF_TYPE;
+	bbq_wr16(out + 1, BBQ_HDR - 1u + sdu_len);
+	out[3] = BBQ_FLAG_MODEM;
+	out[4] = (uint8_t)service;
+	out[5] = (uint8_t)cid;
+	return BBQ_HDR;
+}
+
+static inline uint32_t
+bbq_tlv_result(uint8_t *p, uint32_t error)
+{
+	p[0] = 0x02;
+	bbq_wr16(p + 1, 4);
+	bbq_wr16(p + 3, error ? 1u : 0u);
+	bbq_wr16(p + 5, error);
+	return 7;
+}
+
+/* A CTL message: response (result, then TLV `type` of `n` bytes if `value`) or indication (TLV only). 0 if it does not fit. */
+static inline uint32_t
+bbq_ctl_message(uint8_t *out, uint32_t room, uint32_t flags, uint32_t txn, uint32_t id, uint32_t error,
+    uint32_t type, const uint8_t *value, uint32_t n)
+{
+	uint32_t tlvs = (flags == BBQ_CTL_RESPONSE ? 7u : 0u) + (value ? 3u + n : 0u);
+	uint32_t total = BBQ_HDR + BBQ_CTL_HDR + tlvs;
+	uint8_t *s, *t;
+
+	if (total > room) {
+		return 0;
+	}
+	bbq_frame_header(out, BBQ_CTL_HDR + tlvs, 0, 0);
+	s = out + BBQ_HDR;
+	s[0] = (uint8_t)flags;
+	s[1] = (uint8_t)txn;
+	bbq_wr16(s + 2, id);
+	bbq_wr16(s + 4, tlvs);
+	t = s + BBQ_CTL_HDR;
+	if (flags == BBQ_CTL_RESPONSE) {
+		t += bbq_tlv_result(t, error);
+	}
+	if (value) {
+		t[0] = (uint8_t)type;
+		bbq_wr16(t + 1, n);
+		for (uint32_t i = 0; i < n; i++) {
+			t[3 + i] = value[i];
+		}
+	}
+	return total;
+}
+
+/* A message of a private service from the bridge: a response (result `error`, then `tlvs`) or an indication (`tlvs` only). */
+static inline uint32_t
+bbq_private_message(uint32_t type, uint32_t txn, uint32_t message, uint32_t service, uint32_t cid, uint32_t error,
+    const uint8_t *tlvs, uint32_t tlv_len, uint8_t *out, uint32_t room)
+{
+	uint32_t body = (type == BBQ_RESPONSE ? 7u : 0u) + tlv_len;
+	uint32_t total = BBQ_HDR + BBQ_SDU_HDR + body;
+	uint8_t *s, *t;
+
+	if (total > room || total > 0xffffu) {
+		return 0;
+	}
+	bbq_frame_header(out, BBQ_SDU_HDR + body, service, cid);
+	s = out + BBQ_HDR;
+	s[0] = (uint8_t)type;
+	bbq_wr16(s + 1, txn);
+	bbq_wr16(s + 3, message);
+	bbq_wr16(s + 5, body);
+	t = s + BBQ_SDU_HDR;
+	if (type == BBQ_RESPONSE) {
+		t += bbq_tlv_result(t, error);
+	}
+	for (uint32_t i = 0; i < tlv_len; i++) {
+		t[i] = tlvs[i];
+	}
+	return total;
+}
+
+static inline int
+bbq_find_client(const struct bbq_bridge *b, uint32_t channel, uint32_t service, uint32_t cid)
+{
+	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+		const struct bbq_client *c = &b->client[i];
+		if (c->state != BBQ_FREE && c->channel == channel && c->service == service && c->cid == cid) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+/* Client ids 1..254 per channel and service, the next after the last given (0 is CTL's, 255 broadcast). -1 if none is free. */
+static inline int
+bbq_alloc_client(struct bbq_bridge *b, uint32_t channel, uint32_t service, uint32_t node, uint32_t port)
+{
+	int slot = -1;
+	uint32_t cid = b->last_cid[channel][service];
+
+	for (unsigned i = 0; i < BBQ_MAX_CLIENTS && slot < 0; i++) {
+		if (b->client[i].state == BBQ_FREE) {
+			slot = (int)i;
+		}
+	}
+	if (slot < 0) {
+		return -1;
+	}
+	for (unsigned tries = 0; tries < 254u; tries++) {
+		cid = cid % 254u + 1u;
+		if (bbq_find_client(b, channel, service, cid) < 0) {
+			struct bbq_client *c = &b->client[slot];
+			b->last_cid[channel][service] = (uint8_t)cid;
+			c->state = BBQ_OPEN;
+			c->channel = (uint8_t)channel;
+			c->service = (uint8_t)service;
+			c->cid = (uint8_t)cid;
+			c->private_service = (uint8_t)bbq_private_service(service);
+			c->node = node;
+			c->port = port;
+			return slot;
+		}
+	}
+	return -1;
+}
+
+/* A private client has no port and is gone at once; a modem client waits in BBQ_CLOSING until its port is closed. */
+static inline void
+bbq_release(struct bbq_bridge *b, unsigned slot)
+{
+	struct bbq_client *c = &b->client[slot];
+	c->state = c->private_service ? BBQ_FREE : BBQ_CLOSING;
+}
+
+/* The next client whose QRTR port has to be closed, or -1. The caller closes the port, then calls bbq_slot_free(). */
+static inline int
+bbq_next_closing(const struct bbq_bridge *b)
+{
+	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+		if (b->client[i].state == BBQ_CLOSING) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+static inline void
+bbq_slot_free(struct bbq_bridge *b, unsigned slot)
+{
+	if (slot < BBQ_MAX_CLIENTS) {
+		__builtin_memset(&b->client[slot], 0, sizeof(b->client[slot]));
+	}
+}
+
+static inline struct bbq_result
+bbq_ctl(struct bbq_bridge *b, uint32_t channel, const uint8_t *s, uint32_t n, uint8_t *out, uint32_t room)
+{
+	struct bbq_result r = bbq_result_none(channel);
+	uint32_t txn = s[1], id = bbq_rd16(s + 2), tlen = bbq_rd16(s + 4), vlen = 0;
+	const uint8_t *tlvs = s + BBQ_CTL_HDR, *v;
+
+	r.message = (uint16_t)id;
+	if (s[0] != BBQ_REQUEST || BBQ_CTL_HDR + tlen > n) {
+		b->dropped++;
+		return r;
+	}
+	switch (id) {
+	case BBQ_CTL_GET_CLIENT_ID: {
+		uint32_t service, node = 0, port = 0;
+		uint8_t info[2];
+		int slot;
+
+		v = bbq_tlv(tlvs, tlen, 0x01, &vlen);
+		if (!v || vlen < 1u) {
+			r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, BBQ_ERR_MISSING_ARGUMENT, 0, BBQ_NULL, 0);
+			break;
+		}
+		service = v[0];
+		r.service = (uint8_t)service;
+		if (service == 0 || (!bbq_private_service(service) &&
+		    (b->find_server == BBQ_NULL || !b->find_server(b->context, service, &node, &port)))) {
+			r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, BBQ_ERR_INVALID_SERVICE_TYPE, 0, BBQ_NULL, 0);
+			break;
+		}
+		slot = bbq_alloc_client(b, channel, service, node, port);
+		if (slot < 0) {
+			r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, BBQ_ERR_CLIENT_IDS_EXHAUSTED, 0, BBQ_NULL, 0);
+			break;
+		}
+		info[0] = (uint8_t)service;
+		info[1] = b->client[slot].cid;
+		r.slot = slot;
+		r.cid = info[1];
+		r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, 0, 0x01, info, 2);
+		if (!r.len) {
+			bbq_slot_free(b, (unsigned)slot);
+			r.slot = -1;
+		}
+		break;
+	}
+	case BBQ_CTL_RELEASE_CLIENT_ID: {
+		int slot;
+
+		v = bbq_tlv(tlvs, tlen, 0x01, &vlen);
+		if (!v || vlen < 2u) {
+			r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, BBQ_ERR_MISSING_ARGUMENT, 0, BBQ_NULL, 0);
+			break;
+		}
+		slot = bbq_find_client(b, channel, v[0], v[1]);
+		if (slot < 0 || b->client[slot].state != BBQ_OPEN) {
+			r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, BBQ_ERR_INVALID_CLIENT_ID, 0, BBQ_NULL, 0);
+			break;
+		}
+		r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, 0, 0x01, v, 2);
+		if (r.len) {
+			bbq_release(b, (unsigned)slot);
+			r.slot = slot;
+			r.service = v[0];
+			r.cid = v[1];
+		}
+		break;
+	}
+	case BBQ_CTL_SYNC:
+		r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, 0, 0, BBQ_NULL, 0);
+		for (unsigned i = 0; r.len && i < BBQ_MAX_CLIENTS; i++) {
+			if (b->client[i].state == BBQ_OPEN && b->client[i].channel == channel) {
+				bbq_release(b, i);
+			}
+		}
+		break;
+	case BBQ_CTL_SET_DATA_FORMAT:
+		/* The link-layer protocol TLV (0x10) is echoed; data never passes through QMUX on this modem. */
+		v = bbq_tlv(tlvs, tlen, 0x10, &vlen);
+		r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, 0, 0x10, v && vlen == 2u ? v : BBQ_NULL, 2);
+		b->ctl_accepted++;
+		b->last_ctl = id;
+		break;
+	default:
+		r.len = bbq_ctl_message(out, room, BBQ_CTL_RESPONSE, txn, id, 0, 0, BBQ_NULL, 0);
+		b->ctl_accepted++;
+		b->last_ctl = id;
+		break;
+	}
+	if (r.len) {
+		r.action = BBQ_REPLY;
+	} else {
+		b->dropped++;
+	}
+	return r;
+}
+
+/* One write from the host on QMUX channel `channel` (one frame per write). */
+static inline struct bbq_result
+bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, uint8_t *out, uint32_t room)
+{
+	struct bbq_result r = bbq_result_none(channel);
+	const uint8_t *s = f + BBQ_HDR;
+	uint32_t service, cid;
+	int slot;
+
+	if (channel >= BBQ_CHANNELS || n < BBQ_HDR + BBQ_CTL_HDR || f[0] != BBQ_IF_TYPE || bbq_rd16(f + 1) + 1u != n ||
+	    f[3] != 0) {
+		b->dropped++;
+		return r;
+	}
+	service = f[4];
+	cid = f[5];
+	if (service == 0) {
+		return bbq_ctl(b, channel, s, n - BBQ_HDR, out, room);
+	}
+	slot = bbq_find_client(b, channel, service, cid);
+	if (slot < 0 || b->client[slot].state != BBQ_OPEN || n < BBQ_HDR + BBQ_SDU_HDR ||
+	    BBQ_SDU_HDR + bbq_rd16(s + 5) != n - BBQ_HDR || s[0] != BBQ_REQUEST) {
+		b->dropped++;
+		return r;
+	}
+	r.slot = slot;
+	r.service = (uint8_t)service;
+	r.cid = (uint8_t)cid;
+	r.message = (uint16_t)bbq_rd16(s + 3);
+	r.len = n - BBQ_HDR;
+	if (b->client[slot].private_service) {
+		b->private_requests++;
+		r.action = BBQ_PRIVATE;
+		return r;
+	}
+	r.action = BBQ_FORWARD;
+	r.node = b->client[slot].node;
+	r.port = b->client[slot].port;
+	return r;
+}
+
+/* A QMI message from (node, port) to the port of client `slot`: the QMUX frame for the host, or BBQ_DROP. */
+static inline struct bbq_result
+bbq_modem(struct bbq_bridge *b, unsigned slot, uint32_t node, uint32_t port, const uint8_t *sdu, uint32_t n,
+    uint8_t *out, uint32_t room)
+{
+	struct bbq_result r = bbq_result_none(0);
+	const struct bbq_client *c = slot < BBQ_MAX_CLIENTS ? &b->client[slot] : BBQ_NULL;
+
+	if (!c || c->state != BBQ_OPEN || c->private_service || c->node != node || c->port != port || n < BBQ_SDU_HDR ||
+	    BBQ_SDU_HDR + bbq_rd16(sdu + 5) != n || (sdu[0] != BBQ_RESPONSE && sdu[0] != BBQ_INDICATION) ||
+	    BBQ_HDR + n > room || BBQ_HDR + n > 0xffffu) {
+		b->dropped++;
+		return r;
+	}
+	bbq_frame_header(out, n, c->service, c->cid);
+	for (uint32_t i = 0; i < n; i++) {
+		out[BBQ_HDR + i] = sdu[i];
+	}
+	r.action = BBQ_REPLY;
+	r.len = BBQ_HDR + n;
+	r.slot = (int)slot;
+	r.channel = c->channel;
+	r.service = c->service;
+	r.cid = c->cid;
+	r.message = (uint16_t)bbq_rd16(sdu + 3);
+	return r;
+}
+
+/*
+ * The server at node:port of `service` has gone (QRTR DEL_SERVER, or the MPSS restarted). Its next client is revoked: the
+ * RevokeClientId indication for that client's channel is in `out` (BBQ_REPLY), and the client waits for its port to be closed.
+ * Call until BBQ_DROP.
+ */
+static inline struct bbq_result
+bbq_revoke_next(struct bbq_bridge *b, uint32_t service, uint32_t node, uint32_t port, uint8_t *out, uint32_t room)
+{
+	struct bbq_result r = bbq_result_none(0);
+
+	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+		struct bbq_client *c = &b->client[i];
+		uint8_t info[2];
+
+		if (c->state != BBQ_OPEN || c->private_service || c->service != service || c->node != node || c->port != port) {
+			continue;
+		}
+		info[0] = c->service;
+		info[1] = c->cid;
+		r.len = bbq_ctl_message(out, room, BBQ_CTL_INDICATION, 0, BBQ_CTL_REVOKE_CLIENT_ID, 0, 0x01, info, 2);
+		if (!r.len) {
+			return r;
+		}
+		r.action = BBQ_REPLY;
+		r.slot = (int)i;
+		r.channel = c->channel;
+		r.service = c->service;
+		r.cid = c->cid;
+		r.message = BBQ_CTL_REVOKE_CLIENT_ID;
+		bbq_release(b, i);
+		return r;
+	}
+	return r;
+}
+
+/* The CTL Sync indication a modem sends when its QMUX restarts: every client of every channel is released first. */
+static inline uint32_t
+bbq_restart(struct bbq_bridge *b, uint8_t *out, uint32_t room)
+{
+	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+		if (b->client[i].state == BBQ_OPEN) {
+			bbq_release(b, i);
+		}
+	}
+	return bbq_ctl_message(out, room, BBQ_CTL_INDICATION, 0, BBQ_CTL_SYNC, 0, 0, BBQ_NULL, 0);
+}
+
+#endif /* ANNIBALE_BB_QMUX_H */

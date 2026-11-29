@@ -249,6 +249,9 @@ static LCK_MTX_DECLARE(mpss_glink_lock, &modem_lck_grp);
 
 static bool modem_inited;
 static uint32_t modem_boot_arg;
+/* bb=1: CommCenter's baseband manager talks QMI to the modem through the bridge (iokit/Kernel/AnnibaleBaseband.cpp);
+ * the kernel's own UIM, DMS, NAS, WDS and WMS clients then only look their servers up and send nothing. */
+static uint32_t modem_bb_arg;
 static volatile uint32_t *smem_base;
 static uint64_t smem_phys_active = SM8750_SMEM_PHYS;
 static vm_offset_t ipcc_base;
@@ -369,6 +372,11 @@ modem_sync_sysctls(void)
 #include "annibale_modem_boot.inc"
 #include "annibale_modem_svc.inc"
 extern void annibale_tftp_start(uint32_t instance);
+extern void annibale_bb_start(void);
+extern void annibale_bb_poll(void);
+extern int annibale_bb_pending(void);
+extern void annibale_bb_modem_reset(void);
+extern void annibale_bb_report(void);
 extern void annibale_tftp_poll(void (*rx_poll)(void));
 
 /* ---- SMEM GLINK IPCRTR transport with MPSS (partition 0 <-> 1) ------------------------------------- */
@@ -672,61 +680,7 @@ modem_rat_to_string(uint8_t rat_code)
 	return "LTE";
 }
 
-static void
-modem_qmi_poll_services(void)
-{
-	if (qmi_slots[SLOT_UIM].online && !qmi_slots[SLOT_UIM].queried) {
-		static const uint8_t uim_ev_tlvs[] = { 0x01, 0x04, 0x00, 0x11, 0x00, 0x00, 0x00 };
-		(void)modem_qmi_send(SLOT_UIM, QMI_UIM_EVENT_REG, uim_ev_tlvs, sizeof(uim_ev_tlvs));
-		(void)modem_qmi_send(SLOT_UIM, QMI_UIM_GET_SLOTS_STATUS, NULL, 0);
-		if (modem_qmi_send(SLOT_UIM, QMI_UIM_GET_CARD_STATUS, NULL, 0) == 0) {
-			qmi_slots[SLOT_UIM].queried = true;
-		}
-	}
-	if (qmi_slots[SLOT_DMS].online && !qmi_slots[SLOT_DMS].queried &&
-	    modem_tick >= dms_retry_at_tick &&
-	    modem_qmi_send(SLOT_DMS, QMI_DMS_GET_OPERATING_MODE, NULL, 0) == 0) {
-		qmi_slots[SLOT_DMS].queried = true;
-	}
-	if (qmi_slots[SLOT_NAS].online && !qmi_slots[SLOT_NAS].queried &&
-	    modem_qmi_send(SLOT_NAS, QMI_NAS_GET_SERVING_SYSTEM, NULL, 0) == 0) {
-		qmi_slots[SLOT_NAS].queried = true;
-		modem_qmi_send(SLOT_NAS, QMI_NAS_GET_SIG_INFO, NULL, 0);
-	}
-	if (qmi_slots[SLOT_WDS].online && !qmi_slots[SLOT_WDS].queried &&
-	    modem_status.reg_state == 1 && wds_data_wanted) {
-		static const uint8_t start_tlvs[] = { 0x19, 0x01, 0x00, 0x04 };
-		static const uint8_t rt_tlvs[] = { 0x10, 0x04, 0x00, 0x10, 0x23, 0x00, 0x00 };
-
-		if (modem_qmi_send(SLOT_WDS, QMI_WDS_START_NET_IF, start_tlvs, sizeof(start_tlvs)) == 0) {
-			qmi_slots[SLOT_WDS].queried = true;
-			modem_qmi_send(SLOT_WDS, QMI_WDS_GET_RUNTIME_SETTINGS, rt_tlvs, sizeof(rt_tlvs));
-		}
-	}
-	if (qmi_slots[SLOT_WMS].online && !qmi_slots[SLOT_WMS].queried) {
-		static const uint8_t wms_tlvs[] = { 0x10, 0x01, 0x00, 0x01 };
-		if (modem_qmi_send(SLOT_WMS, QMI_WMS_EVENT_REPORT, wms_tlvs, sizeof(wms_tlvs)) == 0) {
-			qmi_slots[SLOT_WMS].queried = true;
-		}
-	}
-	if (qmi_slots[SLOT_LOC].online && !qmi_slots[SLOT_LOC].queried) {
-		static const uint8_t loc_fields_tlvs[] = { 0x01, 0x02, 0x00, 0x21, 0x00 };
-		static const uint8_t loc_rev_tlvs[] = { 0x01, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00 };
-		(void)modem_qmi_send(SLOT_LOC, QMI_LOC_GET_SUPPORTED_MSGS, NULL, 0);
-		(void)modem_qmi_send(SLOT_LOC, QMI_LOC_GET_SUPPORTED_FIELDS, loc_fields_tlvs, sizeof(loc_fields_tlvs));
-		if (modem_qmi_send(SLOT_LOC, QMI_LOC_INFORM_CLIENT_REV, loc_rev_tlvs, sizeof(loc_rev_tlvs)) == 0) {
-			qmi_slots[SLOT_LOC].queried = true;
-			printf("annibale-modem: QMI LOC querying msgs/fields(0x21) + INFORM_CLIENT_REV=2\n");
-		}
-	}
-	if (qmi_slots[SLOT_LOC].online && loc_reg_ok && !loc_probe_started) {
-		if (modem_qmi_send(SLOT_LOC, QMI_LOC_START, loc_start_tlvs, sizeof(loc_start_tlvs)) == 0) {
-			loc_probe_started = true;
-			loc_stop_tick = modem_tick + 600u;
-			printf("annibale-modem: QMI LOC probe START (15s bounded)\n");
-		}
-	}
-}
+#include "annibale_modem_poll.inc"
 
 static void
 modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const void *data, size_t size)
@@ -1023,10 +977,15 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 
 		if (is_open) {
 			annibale_qrtr_fresh();
+			annibale_bb_poll();
 			annibale_tftp_poll(mpss_glink_poll_rx);
 		}
-		modem_sleep_ms(is_open ? 25 : 200);
+		if (modem_bb_arg != 0 && tick % 400 == 0) {
+			annibale_bb_report();
+		}
+		modem_sleep_ms(annibale_bb_pending() ? 2 : is_open ? 25 : 200);
 	}
+	annibale_bb_modem_reset();
 }
 
 /* ---- /dev/annibale-modem character device ----------------------------------------------------------- */
@@ -1177,6 +1136,7 @@ annibale_modem_init(void)
 	}
 	modem_inited = true;
 	PE_parse_boot_argn("modem", &modem_boot_arg, sizeof(modem_boot_arg));
+	PE_parse_boot_argn("bb", &modem_bb_arg, sizeof(modem_bb_arg));
 
 	major = cdevsw_add(-1, &modem_cdevsw);
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "annibale-modem") == NULL) {
@@ -1187,6 +1147,11 @@ annibale_modem_init(void)
 	if (modem_boot_arg == 0) {
 		printf("annibale-modem: modem=0 (disabled)\n");
 		return;
+	}
+	/* Here, on bsd_init's thread before it starts process 1: launchd picks CommCenter's job by the device tree node that
+	 * annibale_bb_start() makes, and checks only when it loads the job (iokit/Kernel/AnnibaleBasebandClients.inc). */
+	if (modem_bb_arg != 0) {
+		annibale_bb_start();
 	}
 	if (kernel_thread_start(modem_worker_thread, NULL, &th) == KERN_SUCCESS) {
 		thread_deallocate(th);

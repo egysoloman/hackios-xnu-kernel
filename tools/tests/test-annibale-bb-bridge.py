@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Host test of the baseband bridge cores: QMUX <-> QRTR (annibale_bb_qmux.h) and the board side (annibale_bb_board.h).
+
+Also checks where the device tree's /baseband node is made: launchd picks CommCenter's job by that node when it loads the job,
+so the node has to exist before process 1, which holds while annibale_bb_start() runs on bsd_init's own thread.
+"""
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+DEV = ROOT / "xnu/files/bsd/dev/annibale"
+IOKIT = ROOT / "xnu/files/iokit/Kernel"
+
+HARNESS = r'''
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "annibale_bb_qmux.h"
+#include "annibale_bb_board.h"
+
+/* The modem's services in this test: WDS 1 at 0:40, NAS 3 at 0:41, UIM 0x0b at 0:42. */
+static int servers_gone;
+static int find_server(void *ctx, uint32_t service, uint32_t *node, uint32_t *port) {
+    assert(ctx == (void *)0x1234);
+    if (servers_gone) return 0;
+    switch (service) {
+    case 0x01: *node = 0; *port = 40; return 1;
+    case 0x03: *node = 0; *port = 41; return 1;
+    case 0x0b: *node = 0; *port = 42; return 1;
+    default: return 0;
+    }
+}
+
+static uint8_t out[4096];
+
+static uint32_t ctl_request(uint8_t *f, uint32_t txn, uint32_t id, const uint8_t *tlvs, uint32_t tlen) {
+    uint32_t n = BBQ_HDR + BBQ_CTL_HDR + tlen;
+    f[0] = 1; bbq_wr16(f + 1, n - 1); f[3] = 0; f[4] = 0; f[5] = 0;
+    f[6] = 0; f[7] = (uint8_t)txn; bbq_wr16(f + 8, id); bbq_wr16(f + 10, tlen);
+    memcpy(f + 12, tlvs, tlen);
+    return n;
+}
+static uint32_t get_client(uint8_t *f, uint32_t txn, uint8_t service) {
+    uint8_t t[4] = { 0x01, 1, 0, service };
+    return ctl_request(f, txn, BBQ_CTL_GET_CLIENT_ID, t, 4);
+}
+static uint32_t qmi_request(uint8_t *f, uint8_t service, uint8_t cid, uint32_t txn, uint32_t msg, const uint8_t *tlvs, uint32_t tlen) {
+    uint32_t n = BBQ_HDR + BBQ_SDU_HDR + tlen;
+    f[0] = 1; bbq_wr16(f + 1, n - 1); f[3] = 0; f[4] = service; f[5] = cid;
+    f[6] = 0; bbq_wr16(f + 7, txn); bbq_wr16(f + 9, msg); bbq_wr16(f + 11, tlen);
+    memcpy(f + 13, tlvs, tlen);
+    return n;
+}
+/* the result TLV of a CTL response in out[] */
+static uint32_t ctl_error(void) { assert(out[12] == 0x02 && bbq_rd16(out + 13) == 4); return bbq_rd16(out + 17); }
+
+static void test_qmux(void) {
+    struct bbq_bridge b;
+    uint8_t f[512];
+    struct bbq_result r;
+    uint32_t n, vlen;
+
+    bbq_init(&b, find_server, (void *)0x1234);
+
+    /* GetClientId for NAS on qmux1: cid 1, TLV 0x01 {3, 1}, the client tied to 0:41 */
+    n = get_client(f, 7, 0x03);
+    r = bbq_host(&b, 0, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && r.channel == 0 && r.slot >= 0 && r.cid == 1 && r.message == BBQ_CTL_GET_CLIENT_ID);
+    assert(out[0] == 1 && bbq_rd16(out + 1) + 1 == r.len && out[3] == 0x80 && out[4] == 0 && out[5] == 0);
+    assert(out[6] == BBQ_CTL_RESPONSE && out[7] == 7 && bbq_rd16(out + 8) == BBQ_CTL_GET_CLIENT_ID);
+    assert(ctl_error() == 0);
+    { const uint8_t *v = bbq_tlv(out + 12, bbq_rd16(out + 10), 0x01, &vlen); assert(v && vlen == 2 && v[0] == 3 && v[1] == 1); }
+    int nas = r.slot;
+
+    /* a second NAS client on the other channel gets its own id space: cid 1 again; on the same channel cid 2 */
+    n = get_client(f, 8, 0x03);
+    r = bbq_host(&b, 1, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && r.cid == 1 && r.slot != nas);
+    int nas_q2 = r.slot;
+    r = bbq_host(&b, 0, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && r.cid == 2);
+    int nas2 = r.slot;
+
+    /* a service the modem does not have: INVALID_SERVICE_TYPE; a private one (BSP 0xe2) gets a client without a server */
+    n = get_client(f, 9, 0x2f);
+    r = bbq_host(&b, 0, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && r.slot < 0 && ctl_error() == BBQ_ERR_INVALID_SERVICE_TYPE);
+    n = get_client(f, 10, 0xe2);
+    r = bbq_host(&b, 0, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && r.slot >= 0 && ctl_error() == 0);
+    int bsp = r.slot;
+    uint8_t bsp_cid = r.cid;
+    /* GetClientId without its TLV */
+    n = ctl_request(f, 11, BBQ_CTL_GET_CLIENT_ID, 0, 0);
+    r = bbq_host(&b, 0, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && ctl_error() == BBQ_ERR_MISSING_ARGUMENT);
+
+    /* a NAS request goes to 0:41 as the frame minus six bytes */
+    { uint8_t t[4] = { 0x10, 1, 0, 0x55 };
+      n = qmi_request(f, 0x03, 1, 0x1234, 0x0024, t, 4); }
+    r = bbq_host(&b, 0, f, n, out, sizeof out);
+    assert(r.action == BBQ_FORWARD && r.slot == nas && r.node == 0 && r.port == 41 && r.len == n - 6 && r.message == 0x24);
+    /* the same request with a bad length, from the modem's direction, or for an unknown cid: dropped */
+    uint32_t dropped = b.dropped;
+    f[1]++; r = bbq_host(&b, 0, f, n, out, sizeof out); assert(r.action == BBQ_DROP); f[1]--;
+    f[3] = 0x80; r = bbq_host(&b, 0, f, n, out, sizeof out); assert(r.action == BBQ_DROP); f[3] = 0;
+    f[5] = 9; r = bbq_host(&b, 0, f, n, out, sizeof out); assert(r.action == BBQ_DROP); f[5] = 1;
+    f[6] = 2; r = bbq_host(&b, 0, f, n, out, sizeof out); assert(r.action == BBQ_DROP); f[6] = 0;
+    r = bbq_host(&b, 2, f, n, out, sizeof out); assert(r.action == BBQ_DROP);
+    assert(b.dropped == dropped + 5);
+
+    /* the answer from 0:41 comes back to qmux1 with the header in front; from anywhere else it is dropped */
+    { uint8_t sdu[14] = { 2, 0x34, 0x12, 0x24, 0x00, 7, 0, 0x02, 4, 0, 0, 0, 0, 0 };
+      r = bbq_modem(&b, (unsigned)nas, 0, 41, sdu, 14, out, sizeof out);
+      assert(r.action == BBQ_REPLY && r.channel == 0 && r.len == 20 && out[0] == 1 && bbq_rd16(out + 1) == 19);
+      assert(out[3] == 0x80 && out[4] == 3 && out[5] == 1 && memcmp(out + 6, sdu, 14) == 0);
+      r = bbq_modem(&b, (unsigned)nas, 0, 40, sdu, 14, out, sizeof out); assert(r.action == BBQ_DROP);
+      r = bbq_modem(&b, (unsigned)nas, 1, 41, sdu, 14, out, sizeof out); assert(r.action == BBQ_DROP);
+      r = bbq_modem(&b, (unsigned)bsp, 0, 41, sdu, 14, out, sizeof out); assert(r.action == BBQ_DROP);
+      sdu[5] = 8; r = bbq_modem(&b, (unsigned)nas, 0, 41, sdu, 14, out, sizeof out); assert(r.action == BBQ_DROP); sdu[5] = 7;
+      sdu[0] = 0; r = bbq_modem(&b, (unsigned)nas, 0, 41, sdu, 14, out, sizeof out); assert(r.action == BBQ_DROP); sdu[0] = 4;
+      r = bbq_modem(&b, (unsigned)nas_q2, 0, 41, sdu, 14, out, sizeof out);   /* an indication to the qmux2 client */
+      assert(r.action == BBQ_REPLY && r.channel == 1 && out[5] == 1); }
+
+    /* a private request comes back as BBQ_PRIVATE; its "not supported" answer keeps message id and transaction */
+    { n = qmi_request(f, 0xe2, bsp_cid, 0x0102, 0xb001, 0, 0);
+      r = bbq_host(&b, 0, f, n, out, sizeof out);
+      assert(r.action == BBQ_PRIVATE && r.slot == bsp && r.message == 0xb001 && r.len == 7);
+      uint32_t m = bbq_private_message(BBQ_RESPONSE, bbq_rd16(f + 7), r.message, r.service, r.cid, BBQ_ERR_NOT_SUPPORTED, 0, 0, out, sizeof out);
+      assert(m == 20 && out[4] == 0xe2 && out[5] == bsp_cid && out[6] == BBQ_RESPONSE && bbq_rd16(out + 7) == 0x0102);
+      assert(bbq_rd16(out + 9) == 0xb001 && bbq_rd16(out + 11) == 7 && out[13] == 2 && bbq_rd16(out + 16) == 1 && bbq_rd16(out + 18) == BBQ_ERR_NOT_SUPPORTED); }
+
+    /* ReleaseClientId: the NAS client waits for its port to close, takes no more traffic, and its id is not reused until freed */
+    { uint8_t t[5] = { 0x01, 2, 0, 0x03, 1 };
+      n = ctl_request(f, 12, BBQ_CTL_RELEASE_CLIENT_ID, t, 5); }
+    r = bbq_host(&b, 0, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && r.slot == nas && ctl_error() == 0 && b.client[nas].state == BBQ_CLOSING);
+    r = bbq_host(&b, 0, f, n, out, sizeof out);                     /* released twice */
+    assert(r.action == BBQ_REPLY && ctl_error() == BBQ_ERR_INVALID_CLIENT_ID);
+    assert(bbq_next_closing(&b) == nas);
+    { uint8_t t[4] = { 0x10, 1, 0, 0x55 }; uint32_t m = qmi_request(f, 0x03, 1, 1, 0x24, t, 4);
+      r = bbq_host(&b, 0, f, m, out, sizeof out); assert(r.action == BBQ_DROP); }
+    n = get_client(f, 13, 0x03);
+    r = bbq_host(&b, 0, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && r.cid == 3);                    /* round robin after 2 */
+    int nas3 = r.slot;
+    bbq_slot_free(&b, (unsigned)nas);
+    assert(bbq_next_closing(&b) < 0);
+
+    /* Sync on qmux1 releases qmux1's clients only; the private one is gone at once */
+    n = ctl_request(f, 14, BBQ_CTL_SYNC, 0, 0);
+    r = bbq_host(&b, 0, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && ctl_error() == 0);
+    assert(b.client[nas2].state == BBQ_CLOSING && b.client[nas3].state == BBQ_CLOSING && b.client[bsp].state == BBQ_FREE);
+    assert(b.client[nas_q2].state == BBQ_OPEN);
+    for (int s; (s = bbq_next_closing(&b)) >= 0;) bbq_slot_free(&b, (unsigned)s);
+
+    /* SetDataFormat echoes the link-layer TLV; the power-save requests are accepted and counted */
+    { uint8_t t[9] = { 0x01, 1, 0, 0, 0x10, 2, 0, 0x01, 0x00 };
+      n = ctl_request(f, 15, BBQ_CTL_SET_DATA_FORMAT, t, 9); }
+    r = bbq_host(&b, 1, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && ctl_error() == 0);
+    { const uint8_t *v = bbq_tlv(out + 12, bbq_rd16(out + 10), 0x10, &vlen); assert(v && vlen == 2 && v[0] == 1 && v[1] == 0); }
+    { uint8_t t[7] = { 0x01, 4, 0, 1, 0, 0, 0 };
+      n = ctl_request(f, 16, 0x0029, t, 7); }
+    uint32_t accepted = b.ctl_accepted;
+    r = bbq_host(&b, 1, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && ctl_error() == 0 && b.ctl_accepted == accepted + 1 && b.last_ctl == 0x29);
+
+    /* the UIM server goes: its client on qmux2 is revoked by indication, others stay */
+    n = get_client(f, 17, 0x0b);
+    r = bbq_host(&b, 1, f, n, out, sizeof out);
+    int uim = r.slot;
+    uint8_t uim_cid = r.cid;
+    r = bbq_revoke_next(&b, 0x0b, 0, 42, out, sizeof out);
+    assert(r.action == BBQ_REPLY && r.slot == uim && r.channel == 1 && out[6] == BBQ_CTL_INDICATION);
+    assert(bbq_rd16(out + 8) == BBQ_CTL_REVOKE_CLIENT_ID);
+    { const uint8_t *v = bbq_tlv(out + 12, bbq_rd16(out + 10), 0x01, &vlen); assert(v && vlen == 2 && v[0] == 0x0b && v[1] == uim_cid); }
+    r = bbq_revoke_next(&b, 0x0b, 0, 42, out, sizeof out);
+    assert(r.action == BBQ_DROP && b.client[uim].state == BBQ_CLOSING && b.client[nas_q2].state == BBQ_OPEN);
+
+    /* the MPSS restarts: every client is released and the host gets CTL Sync */
+    n = bbq_restart(&b, out, sizeof out);
+    assert(n == 12 && out[6] == BBQ_CTL_INDICATION && bbq_rd16(out + 8) == BBQ_CTL_SYNC && bbq_rd16(out + 10) == 0);
+    assert(b.client[nas_q2].state == BBQ_CLOSING);
+    for (int s; (s = bbq_next_closing(&b)) >= 0;) bbq_slot_free(&b, (unsigned)s);
+
+    /* 64 clients at most; the 65th is told CLIENT_IDS_EXHAUSTED; with no modem every modem service is absent */
+    for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+        n = get_client(f, i, 0x01);
+        r = bbq_host(&b, i & 1, f, n, out, sizeof out);
+        assert(r.action == BBQ_REPLY && ctl_error() == 0);
+    }
+    r = bbq_host(&b, 0, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && ctl_error() == BBQ_ERR_CLIENT_IDS_EXHAUSTED);
+    bbq_init(&b, find_server, (void *)0x1234);
+    servers_gone = 1;
+    n = get_client(f, 1, 0x01);
+    r = bbq_host(&b, 0, f, n, out, sizeof out);
+    assert(r.action == BBQ_REPLY && ctl_error() == BBQ_ERR_INVALID_SERVICE_TYPE);
+    servers_gone = 0;
+
+    /* an answer that does not fit the caller's buffer is dropped, not truncated */
+    n = get_client(f, 2, 0x01);
+    r = bbq_host(&b, 0, f, n, out, 20);
+    assert(r.action == BBQ_DROP && r.slot < 0 && b.client[0].state == BBQ_FREE);
+}
+
+static void test_board(void) {
+    uint8_t reg[0x60];
+    struct bbb_control c;
+    uint64_t in[2], o[4];
+    uint32_t no;
+
+    assert(BBB_CHANNEL_COUNT == 18);
+    assert(bbb_channel_index("qmux1") == BBB_QMUX1 && bbb_channel_index("qmux2") == BBB_QMUX2);
+    assert(bbb_channel_index("sahara") == BBB_SAHARA && bbb_channel_index("pbl") == BBB_PBL);
+    assert(bbb_channels[bbb_channel_index("boot_logger")].id == 20 && bbb_channel_index("qmux") < 0);
+
+    /* BBUEUR25Loader: 0x60 bytes of PK hash, the first 0x30 compared with zeros -> unfused */
+    memset(reg, 0xaa, sizeof reg);
+    bbb_read_register(BBB_BHI_OEM_PK_HASH, reg, 0x60);
+    for (unsigned i = 0; i < 0x60; i++) assert(reg[i] == 0);
+    bbb_read_register(BBB_BHI_MSM_HW_ID, reg, 0x18);
+    assert(reg[4] == 0xe1 && reg[5] == 0x30 && reg[6] == 0x1f && reg[7] == 0 && reg[0] == 0 && reg[8] == 0);
+    bbb_read_register(BBB_BHI_SERIAL, reg, 4);
+    assert(reg[0] == 0x30 && reg[3] == 0x4b);
+    bbb_read_register(BBB_BHI_NUM_SEG, reg, 4);
+    assert(reg[0] == 0 && reg[3] == 0);
+
+    bbb_control_init(&c);
+    no = 1; assert(bbb_control_call(&c, BBB_SEL_GET_PMU_EXTON, 0, 0, o, &no) == BBB_OK && no == 1 && o[0] == 1);
+    in[0] = 0; no = 0; assert(bbb_control_call(&c, BBB_SEL_POWER, in, 1, o, &no) == BBB_OK);
+    no = 1; assert(bbb_control_call(&c, BBB_SEL_GET_PMU_EXTON, 0, 0, o, &no) == BBB_OK && o[0] == 0);
+    no = 0; assert(bbb_control_call(&c, BBB_SEL_POWERCYCLE, 0, 0, o, &no) == BBB_OK && c.powered == 1 && c.resets == 1);
+    no = 1; assert(bbb_control_call(&c, BBB_SEL_GET_RESET, 0, 0, o, &no) == BBB_OK && no == 1 && o[0] == 0);
+    in[0] = 7; no = 0; assert(bbb_control_call(&c, BBB_SEL_SET_MANAGER_STATE, in, 1, o, &no) == BBB_OK);
+    no = 1; assert(bbb_control_call(&c, BBB_SEL_GET_MANAGER_STATE, 0, 0, o, &no) == BBB_OK && o[0] == 7);
+    in[0] = 3; no = 0; assert(bbb_control_call(&c, BBB_SEL_SET_BASEBAND_STATE, in, 1, o, &no) == BBB_OK);
+    no = 1; assert(bbb_control_call(&c, BBB_SEL_GET_BASEBAND_STATE, 0, 0, o, &no) == BBB_OK && o[0] == 3);
+    in[0] = 5; in[1] = 9; no = 0; assert(bbb_control_call(&c, BBB_SEL_SET_PROPERTY, in, 2, o, &no) == BBB_OK);
+    no = 1; assert(bbb_control_call(&c, BBB_SEL_GET_PROPERTY, in, 1, o, &no) == BBB_OK && o[0] == 9);
+    in[0] = 6; no = 1; assert(bbb_control_call(&c, BBB_SEL_GET_PROPERTY, in, 1, o, &no) == BBB_OK && o[0] == 0);
+    in[0] = 2; no = 0; assert(bbb_control_call(&c, BBB_SEL_SET_BUDGET_POLICY, in, 1, o, &no) == BBB_OK);
+    no = 1; assert(bbb_control_call(&c, BBB_SEL_GET_BUDGET_POLICY, 0, 0, o, &no) == BBB_OK && o[0] == 2);
+    no = 0; assert(bbb_control_call(&c, BBB_SEL_GET_MANAGER_STATE, 0, 0, o, &no) == BBB_BAD_ARGUMENT);
+    no = 0; assert(bbb_control_call(&c, BBB_SEL_RESET, 0, 0, o, &no) == BBB_BAD_ARGUMENT);
+    no = 0; assert(bbb_control_call(&c, BBB_SEL_RESET_SPMI, in, 1, o, &no) == BBB_UNSUPPORTED && c.last_unsupported == BBB_SEL_RESET_SPMI);
+    no = 0; assert(bbb_control_call(&c, BBB_SEL_DEBUG_COMMAND, 0, 0, o, &no) == BBB_UNSUPPORTED && c.unsupported == 2);
+    /* self-identify (15): no scalars either way, accepted */
+    no = 0; assert(bbb_control_call(&c, BBB_SEL_SELF_IDENTIFY, 0, 0, o, &no) == BBB_OK && no == 0 && c.unsupported == 2);
+    /* the report names each unsupported selector below 64 once */
+    no = 0; assert(bbb_control_call(&c, BBB_SEL_DEBUG_COMMAND, 0, 0, o, &no) == BBB_UNSUPPORTED && c.unsupported == 3);
+    no = 0; assert(bbb_control_call(&c, 70, 0, 0, o, &no) == BBB_UNSUPPORTED && c.last_unsupported == 70);
+    assert(c.unsupported_seen == ((1ull << BBB_SEL_RESET_SPMI) | (1ull << BBB_SEL_DEBUG_COMMAND)));
+}
+
+/* /baseband as in DeviceTree.v57ap of 23G90: the strings with their zero, class 3 and imeisv 10 as little-endian words */
+static void test_device_tree_node(void) {
+    static const struct { const char *name; const char *bytes; uint32_t length; } want[] = {
+        { "name", "baseband", 9 }, { "device_type", "baseband", 9 }, { "compatible", "baseband,n41", 13 },
+        { "class", "\x03\x00\x00\x00", 4 }, { "imeisv", "\x0a\x00\x00\x00", 4 },
+    };
+    assert(strcmp(BBB_DT_NODE, "baseband") == 0);
+    assert(BBB_DT_PROPERTY_COUNT == sizeof want / sizeof want[0]);
+    for (unsigned i = 0; i < BBB_DT_PROPERTY_COUNT; i++) {
+        const struct bbb_dt_property *p = &bbb_dt_baseband[i];
+        assert(strcmp(p->name, want[i].name) == 0 && p->length == want[i].length);
+        assert(memcmp(p->value, want[i].bytes, p->length) == 0);
+    }
+}
+
+int main(void) {
+    test_qmux();
+    test_board();
+    test_device_tree_node();
+    puts("bb bridge host test: PASS");
+    return 0;
+}
+'''
+
+
+def body(path, name):
+    """The body of C function `name` in `path`: from its definition line to the first closing brace in column 0."""
+    text = path.read_text()
+    match = re.search(r"^" + re.escape(name) + r"\(void\)\n\{\n(.*?)^\}", text, re.S | re.M)
+    assert match, f"{path.name}: no definition of {name}()"
+    return match.group(1)
+
+
+def check_node_order():
+    modem = DEV / "annibale_modem.c"
+    init = body(modem, "annibale_modem_init")
+    start = init.find("annibale_bb_start();")
+    assert start > init.find("if (modem_boot_arg == 0)") >= 0, "annibale_bb_start() must follow the modem=0 return"
+    assert start < init.find("kernel_thread_start(modem_worker_thread"), "annibale_bb_start() must precede the worker"
+    assert "if (modem_bb_arg != 0)" in init[:start], "annibale_bb_start() only with bb=1"
+    assert modem.read_text().count("annibale_bb_start();") == 1, "annibale_bb_start() has one call site"
+    # bsd_init -> annibale_audio_init -> annibale_battery_init -> annibale_modem_init, all on bsd_init's thread
+    assert "annibale_battery_init();" in body(DEV / "annibale_audio.c", "annibale_audio_init")
+    assert "annibale_modem_init();" in body(DEV / "annibale_battery.c", "annibale_battery_init")
+    patch = (ROOT / "xnu26/patches/08-bsd%kern%bsd_init.c.patch").read_text()
+    assert re.search(r"devfs_kernel_mount\(mounthere\);\n(\+.*\n)*\+\s*annibale_audio_init\(\);", patch)
+    stock = next(ROOT.glob("xnu-src/xnu-*/bsd/kern/bsd_init.c"), None)
+    if stock is not None:
+        text = stock.read_text()
+        assert 0 <= text.find("annibale_audio_init();") < text.find("bsd_utaskbootstrap();"), \
+            "annibale_audio_init() must run before bsd_init starts process 1"
+    # the node comes after the services and only when all of them are there
+    bb = body(IOKIT / "AnnibaleBasebandClients.inc", "annibale_bb_start")
+    node = bb.find("bb_device_tree_node();")
+    assert node > bb.rfind("bb_publish(") > 0 and "if (made == wanted)" in bb[:node]
+
+
+def main():
+    check_node_order()
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "t.c"
+        exe = Path(tmp) / "t"
+        src.write_text(HARNESS)
+        for std, extra in (("c11", []), ("c++17", ["-x", "c++"])):
+            cmd = ["cc", *extra, f"-std={std}", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                   "-fsanitize=address,undefined", "-I", str(DEV), str(src), "-o", str(exe)]
+            subprocess.run(cmd, check=True)
+            subprocess.run([str(exe)], check=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -9,10 +9,10 @@
  * and everything else follows from that: the status bar's battery, the lock screen's "Charging",
  * the Batteries widget, Settings > Battery.
  *
- * What the values are comes from the audio DSP's battery manager (bsd/dev/annibale_adsp.c,
- * with adsp=1, unless battmgr=0), by way of bsd/dev/annibale/annibale_battery_state.c, which calls
- * AnnibaleBatteryReport() with every reading. Nothing here asks the charger anything or tells it
- * anything.
+ * The values come from bsd/dev/annibale/annibale_battery.c (the BQ27Z561 fuel gauge, and whether a
+ * supply is attached from the VBUS that the audio DSP's charger measures) by way of
+ * bsd/dev/annibale/annibale_battery_state.c, which calls AnnibaleBatteryReport() with every reading.
+ * Nothing here asks the charger anything or tells it anything.
  *
  * The service itself is made at boot by AnnibaleBatteryStart() (from annibale_battery_init, next
  * to the AppleSMC stub), publishing skeleton BatteryData/ChargerData dictionaries before any real
@@ -22,9 +22,10 @@
  * service with the empty dictionaries closes that window (its once-per-boot abort, then stable on
  * relaunch).
  *
- * As on Apple's newer batteries, CurrentCapacity is the percentage that the fuel gauge shows (and
- * MaxCapacity 100); the charges in mAh are AppleRawCurrentCapacity, AppleRawMaxCapacity (what the
- * gauge has learnt a full charge to be), NominalChargeCapacity and DesignCapacity.
+ * As on Apple's newer batteries, CurrentCapacity is the percentage that the phone shows (and
+ * MaxCapacity 100); the charges in mAh are AppleRawCurrentCapacity (the gauge's RemainingCapacity),
+ * AppleRawMaxCapacity (what the gauge has learnt a full charge to be), NominalChargeCapacity and
+ * DesignCapacity.
  */
 
 #include <IOKit/IOLib.h>
@@ -151,8 +152,10 @@ set_data(OSDictionary * dict, const char * key, const void * bytes, unsigned len
  * properties (IORegistryEntryCreateCFProperties on the first IOPMPowerSource
  * match): BatteryAlgorithmsInit requires non-empty BatteryData, ChargerData, and
  * BatteryData["LifetimeData"], and OnDeviceACAM (BatteryAlgorithms.framework)
- * expects TimeAtHighSoc as NSData (4-byte uint32 bins) and VacVoltageLimit in
- * [4335, 4505] mV.
+ * expects TimeAtHighSoc as NSData of 4-byte integer bins
+ * (CommonSerialization::convertTeqIntoScalar(NSData *) weighs each bin) and
+ * VacVoltageLimit in [4335, 4505] mV; powerd's battery data collection also
+ * takes TimeAtHighSoc only as NSData.
  */
 void
 AnnibaleBattery::dicts(int32_t cycles)
@@ -190,20 +193,22 @@ void
 AnnibaleBattery::report(const struct annibale_battery_state * b)
 {
 	int percent = (b->percent_hundredths + 50) / 100;
-	/*
-	 * Charging means plugged in and the battery not feeding the phone, as an iPhone and Android show it:
-	 * near full the charger stops (POWER_SUPPLY_STATUS_NOT_CHARGING) until the recharge threshold, and
-	 * with only STATUS_CHARGING counted the status bar lost its bolt at 99% on a charger. On the K90
-	 * both fields come from the fuel gauge's current (annibale_battery.c).
-	 */
-	bool charging = b->external && b->status != 2;          /* not POWER_SUPPLY_STATUS_DISCHARGING */
 
 	percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
 	setBatteryInstalled(b->present != 0);
 	setExternalConnected(b->external != 0);
 	setExternalChargeCapable(b->external != 0);
-	setIsCharging(charging);
-	flag("FullyCharged", b->external && (b->status == 4 || percent == 100));    /* POWER_SUPPLY_STATUS_FULL */
+	/*
+	 * IsCharging while the charger charges, as AppleSmartBattery sets it from the charger's status with
+	 * a supply connected (kMStateCmd in PowerManagement's AppleSmartBattery.cpp); FullyCharged once the
+	 * charger has stopped at the shown 100%. annibale_battery.c makes status from the charger's state.
+	 * The bolt does not depend on IsCharging: powerd publishes AppleRawExternalConnected as "Show
+	 * Charging UI", and BatteryCenter's device is charging with "Is Charging" or "Show Charging UI".
+	 * powerd sets "Is Finishing Charge" with IsCharging from 99%, and "Is Charged" on a supply without
+	 * IsCharging with FullyCharged or at 100%.
+	 */
+	setIsCharging(b->status == 1);                          /* POWER_SUPPLY_STATUS_CHARGING */
+	flag("FullyCharged", b->status == 4);                   /* POWER_SUPPLY_STATUS_FULL */
 	flag("AppleRawExternalConnected", b->external != 0);
 	setCurrentCapacity((unsigned) percent);
 	setMaxCapacity(100);

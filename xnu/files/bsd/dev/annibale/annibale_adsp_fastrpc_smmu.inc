@@ -36,6 +36,8 @@
 #define ADSP_HANDOFF_SMR_MASK        0x0002u
 
 #define ADSP_FASTRPC_COMPUTE_SID     4u
+/* fastrpc remote-arg addresses carry the compute-cb SID in bits 32+ (Linux fastrpc_buf_alloc()). */
+#define ADSP_FASTRPC_SID_HI          ((uint64_t)ADSP_FASTRPC_COMPUTE_SID << 32)
 #define ADSP_FASTRPC_STREAM_COUNT    2u
 
 struct adsp_fastrpc_stream_spec {

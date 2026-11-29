@@ -1,0 +1,597 @@
+/*
+ * The services and user clients of AnnibaleBaseband.cpp, which includes this file after its queues and helpers.
+ * Selectors and argument shapes: bsd/dev/annibale/annibale_bb_board.h.
+ */
+
+/* ------------------------------------------------------------------ AppleBasebandPCIInterface: one per channel */
+
+class AppleBasebandPCIInterface : public IOService
+{
+	OSDeclareDefaultStructors(AppleBasebandPCIInterface);
+	uint32_t fChannel;
+public:
+	bool setup(uint32_t channel);
+	uint32_t channel() const { return fChannel; }
+	/* IOABPClass::start_nl puts ABPInterfaceProtocol straight into the IOServiceMatching dictionary. IOService does not compare a
+	 * key it does not know; the service does, or every client would get whichever channel matched first. */
+	virtual bool matchPropertyTable(OSDictionary *table, SInt32 *score) APPLE_KEXT_OVERRIDE;
+	virtual bool matchPropertyTable(OSDictionary *table) APPLE_KEXT_OVERRIDE;
+};
+OSDefineMetaClassAndStructors(AppleBasebandPCIInterface, IOService);
+
+bool
+AppleBasebandPCIInterface::setup(uint32_t channel)
+{
+	fChannel = channel;
+	return setProperty(BBB_PROTOCOL_KEY, bbb_channels[channel].name) &&
+	       setProperty(kIOUserClientClassKey, "AppleBasebandPCIUserClient");
+}
+
+bool
+AppleBasebandPCIInterface::matchPropertyTable(OSDictionary *table, SInt32 *score)
+{
+	return IOService::matchPropertyTable(table, score) && compareProperty(table, BBB_PROTOCOL_KEY);
+}
+
+bool
+AppleBasebandPCIInterface::matchPropertyTable(OSDictionary *table)
+{
+	return IOService::matchPropertyTable(table) && compareProperty(table, BBB_PROTOCOL_KEY);
+}
+
+class AppleBasebandPCIUserClient : public IOUserClient
+{
+	OSDeclareDefaultStructors(AppleBasebandPCIUserClient);
+	task_t fTask;
+	uint32_t fChannel;
+public:
+	virtual bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) APPLE_KEXT_OVERRIDE;
+	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
+	    OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
+private:
+	void closeChannel(void);
+	IOReturn write(IOExternalMethodArguments *args);
+	IOReturn read(IOExternalMethodArguments *args);
+	IOReturn readRegister(IOExternalMethodArguments *args);
+};
+OSDefineMetaClassAndStructors(AppleBasebandPCIUserClient, IOUserClient);
+
+bool
+AppleBasebandPCIUserClient::initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties)
+{
+	fTask = task;
+	return IOUserClient::initWithTask(task, security, type, properties);
+}
+
+bool
+AppleBasebandPCIUserClient::start(IOService *provider)
+{
+	AppleBasebandPCIInterface *interface = OSDynamicCast(AppleBasebandPCIInterface, provider);
+
+	if (interface == NULL || !IOUserClient::start(provider)) {
+		return false;
+	}
+	fChannel = interface->channel();
+	return true;
+}
+
+void
+AppleBasebandPCIUserClient::closeChannel(void)
+{
+	bb_abort_reads(fChannel, this, kIOReturnAborted);
+	IOLockLock(bb_lock);
+	if (bb_ch[fChannel].owner == this) {
+		bb_ch[fChannel].owner = NULL;
+		IOLockWakeup(bb_lock, &bb_ch[fChannel], false);
+	}
+	IOLockUnlock(bb_lock);
+}
+
+IOReturn
+AppleBasebandPCIUserClient::clientClose(void)
+{
+	closeChannel();
+	terminate();
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AppleBasebandPCIUserClient::write(IOExternalMethodArguments *args)
+{
+	uint8_t *copy;
+	uint32_t len = 0;
+
+	if (bb_is_async(args)) {
+		if (args->scalarInputCount < 2) {
+			return kIOReturnBadArgument;
+		}
+		len = (uint32_t)args->scalarInput[1];
+		copy = bb_copy_in(fTask, args->scalarInput[0], len);
+	} else {
+		copy = bb_copy_struct(args, &len);
+	}
+	if (copy == NULL) {
+		return kIOReturnBadArgument;
+	}
+	IOLockLock(bb_lock);
+	bb_host_write(fChannel, copy, len);
+	IOLockUnlock(bb_lock);
+	IOFreeData(copy, len);
+	if (bb_is_async(args)) {
+		bb_reply(args, kIOReturnSuccess, 1, len);
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AppleBasebandPCIUserClient::read(IOExternalMethodArguments *args)
+{
+	bb_channel *ch = &bb_ch[fChannel];
+	IOReturn result;
+	uint64_t deadline = 0;
+	int waited = THREAD_AWAKENED;
+	bb_frame frame;
+
+	if (bb_is_async(args)) {
+		bb_read r;
+		bool queued;
+
+		if (args->scalarInputCount < 2 || args->scalarInput[1] == 0 || args->scalarInput[1] > BB_FRAME_MAX) {
+			return kIOReturnBadArgument;
+		}
+		memset(&r, 0, sizeof(r));
+		bb_copy_reference(r.reference, args);
+		r.len = (uint32_t)args->scalarInput[1];
+		r.owner = this;
+		r.memory = IOMemoryDescriptor::withAddressRange(args->scalarInput[0], r.len, kIODirectionIn, fTask);
+		if (r.memory == NULL || r.memory->prepare() != kIOReturnSuccess) {
+			OSSafeReleaseNULL(r.memory);
+			return kIOReturnVMError;
+		}
+		IOLockLock(bb_lock);
+		queued = ch->reads_waiting < BB_READS;
+		if (queued) {
+			ch->reads[ch->reads_waiting++] = r;
+			if (ch->count != 0) {
+				thread_call_enter(bb_complete_call);
+			}
+		}
+		IOLockUnlock(bb_lock);
+		if (!queued) {
+			r.memory->complete();
+			r.memory->release();
+			return kIOReturnNoResources;
+		}
+		return kIOReturnSuccess;
+	}
+	/* synchronous: the next frame, waiting up to BB_SYNC_READ_SECONDS or until the channel is closed */
+	clock_interval_to_deadline(BB_SYNC_READ_SECONDS, kSecondScale, &deadline);
+	IOLockLock(bb_lock);
+	while (ch->count == 0 && ch->owner == this && waited == THREAD_AWAKENED) {
+		waited = IOLockSleepDeadline(bb_lock, ch, deadline, THREAD_INTERRUPTIBLE);
+	}
+	frame = bb_pop(fChannel);
+	IOLockUnlock(bb_lock);
+	if (frame.data == NULL) {
+		return waited == THREAD_TIMED_OUT ? kIOReturnTimeout : kIOReturnAborted;
+	}
+	result = bb_copy_out(args, frame.data, frame.len);
+	IOFreeData(frame.data, frame.len);
+	return result;
+}
+
+/* IOABPClass::readRegister: one scalar, the register, and a structure output of the size asked for. */
+IOReturn
+AppleBasebandPCIUserClient::readRegister(IOExternalMethodArguments *args)
+{
+	uint32_t reg, size;
+	uint8_t data[0x100];
+
+	if (args->scalarInputCount < 1) {
+		return kIOReturnBadArgument;
+	}
+	reg = (uint32_t)args->scalarInput[0];
+	size = args->structureOutputDescriptor != NULL ? (uint32_t)args->structureOutputDescriptor->getLength() :
+	    args->structureOutputSize;
+	if (size == 0 || size > sizeof(data)) {
+		return kIOReturnBadArgument;
+	}
+	bbb_read_register(reg, data, size);
+	IOLockLock(bb_lock);
+	if (reg < 32 && !(bb_registers_seen & (1u << reg))) {
+		bb_registers_seen |= 1u << reg;
+		IOLog("annibale-bb: %s register %u read, %u bytes\n", bbb_channels[fChannel].name, reg, size);
+	}
+	IOLockUnlock(bb_lock);
+	return bb_copy_out(args, data, size);
+}
+
+IOReturn
+AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
+    OSObject *target, void *reference)
+{
+	(void)dispatch;
+	(void)target;
+	(void)reference;
+	if (args == NULL) {
+		return kIOReturnBadArgument;
+	}
+	switch (selector) {
+	case BBB_IF_OPEN: {
+		bb_channel *ch = &bb_ch[fChannel];
+		bool free_channel;
+
+		IOLockLock(bb_lock);
+		free_channel = ch->owner == NULL || ch->owner == this;
+		if (free_channel) {
+			ch->owner = this;
+			if (ch->opens++ == 0) {
+				IOLog("annibale-bb: %s opened\n", bbb_channels[fChannel].name);
+			}
+		}
+		IOLockUnlock(bb_lock);
+		return free_channel ? kIOReturnSuccess : kIOReturnExclusiveAccess;
+	}
+	case BBB_IF_CLOSE:
+		closeChannel();
+		return kIOReturnSuccess;
+	case BBB_IF_WRITE:
+		return write(args);
+	case BBB_IF_READ:
+		return read(args);
+	case BBB_IF_SEND_IMAGE: {
+		/* BHI image push: the modem already runs its own firmware, so the image is taken and dropped. */
+		uint64_t len = args->scalarInputCount > 1 ? args->scalarInput[1] : 0;
+
+		IOLockLock(bb_lock);
+		bb_images++;
+		IOLockUnlock(bb_lock);
+		IOLog("annibale-bb: %s sendImage %llu bytes taken and dropped\n", bbb_channels[fChannel].name, len);
+		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+			args->scalarOutput[i] = 0;
+		}
+		if (bb_is_async(args)) {
+			bb_reply(args, kIOReturnSuccess, 2, len, 0);
+		}
+		return kIOReturnSuccess;
+	}
+	case BBB_IF_READ_REGISTER:
+		return readRegister(args);
+	case BBB_IF_ABORT_CHANNEL:
+		bb_abort_reads(fChannel, this, kIOReturnAborted);
+		if (bb_is_async(args)) {
+			bb_reply(args, kIOReturnSuccess, 0);
+		}
+		return kIOReturnSuccess;
+	case BBB_IF_START_CHANNEL:
+	case BBB_IF_UNMAP_MEMORY:
+	case BBB_IF_DEREGISTER_TIME_EVENT:
+		if (bb_is_async(args)) {
+			bb_reply(args, kIOReturnSuccess, 0);
+		}
+		return kIOReturnSuccess;
+	case BBB_IF_REGISTER_TIME_EVENT:         /* no time event is ever sent: there is no PCIe time base */
+		return kIOReturnSuccess;
+	default:                                /* time sync, map memory: nothing on this modem reads shared host memory */
+		IOLog("annibale-bb: %s selector %u unsupported\n", bbb_channels[fChannel].name, selector);
+		return kIOReturnUnsupported;
+	}
+}
+
+/* ------------------------------------------------------------------ AppleBasebandPCIControl */
+
+class AppleBasebandPCIControl : public IOService
+{
+	OSDeclareDefaultStructors(AppleBasebandPCIControl);
+};
+OSDefineMetaClassAndStructors(AppleBasebandPCIControl, IOService);
+
+class AppleBasebandPCIControlUserClient : public IOUserClient
+{
+	OSDeclareDefaultStructors(AppleBasebandPCIControlUserClient);
+	OSAsyncReference64 fLogs;
+	bool fLogsPending;
+public:
+	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
+	    OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
+private:
+	void endLogs(void);
+};
+OSDefineMetaClassAndStructors(AppleBasebandPCIControlUserClient, IOUserClient);
+
+/* There are no modem logs on this path: a read waits until the client closes. */
+void
+AppleBasebandPCIControlUserClient::endLogs(void)
+{
+	io_user_reference_t none[1] = { 0 };
+
+	if (fLogsPending) {
+		fLogsPending = false;
+		AnnibaleBBAsync::send(fLogs, kIOReturnAborted, none, 1);
+	}
+}
+
+IOReturn
+AppleBasebandPCIControlUserClient::clientClose(void)
+{
+	endLogs();
+	terminate();
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AppleBasebandPCIControlUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
+{
+	(void)dispatch;
+	(void)target;
+	(void)reference;
+	if (args == NULL) {
+		return kIOReturnBadArgument;
+	}
+	switch (selector) {
+	case BBB_CTL_OPEN:
+	case BBB_CTL_LOGGER_TUNE:
+		return kIOReturnSuccess;
+	case BBB_CTL_CLOSE:
+		endLogs();
+		return kIOReturnSuccess;
+	case BBB_CTL_READ_LOGS:
+		if (!bb_is_async(args) || fLogsPending) {
+			return kIOReturnBadArgument;
+		}
+		bb_copy_reference(fLogs, args);
+		fLogsPending = true;
+		return kIOReturnSuccess;
+	default:
+		IOLog("annibale-bb: AppleBasebandPCIControl selector %u unsupported\n", selector);
+		return kIOReturnUnsupported;
+	}
+}
+
+/* ------------------------------------------------------------------ AppleBaseband: the board lines */
+
+class AppleBaseband : public IOService
+{
+	OSDeclareDefaultStructors(AppleBaseband);
+};
+OSDefineMetaClassAndStructors(AppleBaseband, IOService);
+
+class AppleBasebandUserClient : public IOUserClient
+{
+	OSDeclareDefaultStructors(AppleBasebandUserClient);
+public:
+	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
+	    OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
+};
+OSDefineMetaClassAndStructors(AppleBasebandUserClient, IOUserClient);
+
+IOReturn
+AppleBasebandUserClient::clientClose(void)
+{
+	terminate();
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AppleBasebandUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
+    OSObject *target, void *reference)
+{
+	uint64_t out[4] = { 0 };
+	uint32_t nout;
+	int result;
+
+	(void)dispatch;
+	(void)target;
+	(void)reference;
+	if (args == NULL) {
+		return kIOReturnBadArgument;
+	}
+	nout = args->scalarOutputCount < 4 ? args->scalarOutputCount : 4;
+	if (selector == BBB_SEL_SELF_IDENTIFY && args->structureInput != NULL && args->structureInputSize != 0) {
+		char name[64];
+		uint32_t len = args->structureInputSize < sizeof(name) - 1 ? args->structureInputSize : (uint32_t)sizeof(name) - 1;
+
+		memcpy(name, args->structureInput, len);
+		name[len] = 0;
+		IOLog("annibale-bb: AppleBaseband client \"%s\"\n", name);
+	}
+	IOLockLock(bb_lock);
+	result = bbb_control_call(&bb_board, selector, args->scalarInput, args->scalarInputCount, out, &nout);
+	IOLockUnlock(bb_lock);
+	if (result != BBB_OK) {
+		IOLog("annibale-bb: AppleBaseband selector %u (%u in, %u out) -> 0x%x\n", selector, args->scalarInputCount,
+		    args->scalarOutputCount, result);
+	}
+	for (uint32_t i = 0; i < nout; i++) {
+		args->scalarOutput[i] = out[i];
+	}
+	args->scalarOutputCount = nout;
+	return result;
+}
+
+/* ------------------------------------------------------------------ the data plane's services (M3) */
+
+/* There is no data path yet: every AppleIPAppender method answers unsupported, and the first call of each is logged with its
+ * shape, which is what M3 implements against. */
+class AppleIPAppender : public IOService
+{
+	OSDeclareDefaultStructors(AppleIPAppender);
+};
+OSDefineMetaClassAndStructors(AppleIPAppender, IOService);
+
+class AppleIPAppenderUserClient : public IOUserClient
+{
+	OSDeclareDefaultStructors(AppleIPAppenderUserClient);
+public:
+	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
+	    OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
+};
+OSDefineMetaClassAndStructors(AppleIPAppenderUserClient, IOUserClient);
+
+IOReturn
+AppleIPAppenderUserClient::clientClose(void)
+{
+	terminate();
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AppleIPAppenderUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
+    OSObject *target, void *reference)
+{
+	static uint32_t seen;
+
+	(void)dispatch;
+	(void)target;
+	(void)reference;
+	if (args == NULL) {
+		return kIOReturnBadArgument;
+	}
+	if (selector < 32 && !(__atomic_fetch_or(&seen, 1u << selector, __ATOMIC_RELAXED) & (1u << selector))) {
+		IOLog("annibale-bb: AppleIPAppender selector %u (scalars %u/%u, struct %u/%u) unsupported\n", selector,
+		    args->scalarInputCount, args->scalarOutputCount, args->structureInputSize, args->structureOutputSize);
+	}
+	return kIOReturnUnsupported;
+}
+
+/* libPCITransport's PDP listener matches the base class; ApplePDPHelper picks its variant by the leaf (the MAV one). */
+class AppleBasebandPCIPDPManagerBase : public IOService
+{
+	OSDeclareDefaultStructors(AppleBasebandPCIPDPManagerBase);
+};
+OSDefineMetaClassAndStructors(AppleBasebandPCIPDPManagerBase, IOService);
+
+class AppleBasebandPCIPDPManager : public AppleBasebandPCIPDPManagerBase
+{
+	OSDeclareDefaultStructors(AppleBasebandPCIPDPManager);
+};
+OSDefineMetaClassAndStructors(AppleBasebandPCIPDPManager, AppleBasebandPCIPDPManagerBase);
+
+class AppleBasebandPCIMAVPDPManager : public AppleBasebandPCIPDPManager
+{
+	OSDeclareDefaultStructors(AppleBasebandPCIMAVPDPManager);
+};
+OSDefineMetaClassAndStructors(AppleBasebandPCIMAVPDPManager, AppleBasebandPCIPDPManager);
+
+/* ------------------------------------------------------------------ publication */
+
+static bool
+bb_publish(IOService *service, IOService *provider, const char *user_client)
+{
+	if (service == NULL || !service->init()) {
+		OSSafeReleaseNULL(service);
+		return false;
+	}
+	if ((user_client != NULL && !service->setProperty(kIOUserClientClassKey, user_client)) || !service->attach(provider)) {
+		service->release();
+		return false;
+	}
+	if (!service->start(provider)) {
+		service->detach(provider);
+		service->release();
+		return false;
+	}
+	service->registerService();
+	service->release();                     /* the registry holds it */
+	return true;
+}
+
+/*
+ * The device tree's "baseband" node, whose properties are in bbb_dt_baseband (annibale_bb_board.h). MobileGestalt answers
+ * HasBaseband by looking for a node of exactly that name in the IODeviceTree plane (libMobileGestalt 0x1b22b2ffc,
+ * -[MGIOKitHelper deviceTreeNodeIsPresent:withExactName:withNodeClass:] at 0x1b22b34a8: IORegistryCreateIterator over
+ * "IODeviceTree", IORegistryEntryGetName compared exactly). libTelephonyUtil (0x1aaf130c4) reads HasBaseband first; when it is
+ * false and the device is neither an iPad nor a Watch it logs "Detected an unsupported non-baseband device", and CommCenter's
+ * BasebandModeManager settles on kNoBaseband without ever opening the PCIe services. launchd chooses between
+ * com.apple.CommCenter (_LimitLoadToDeviceTree baseband) and com.apple.CommCenter-noncellular (_LimitLoadFromDeviceTree) by
+ * the same node: when it loads a job it asks io_device_tree_entry_exists_with_name (MIG 2887, IODTFindMatchingEntries by
+ * name; launchd 0x100045310), and it does not ask again later.
+ *
+ * So the node must be there before process 1 starts. annibale_modem_init() calls annibale_bb_start() from bsd_init, ahead of
+ * bsd_utaskbootstrap(); MobileGestalt may keep its answer in a cache file, which init removes at each boot before launchd runs
+ * (userland/src/boot/init_mount.inc in hackios-xnu-userland). The node is built the way IODeviceTreeAlloc builds one: an
+ * IOService whose properties are OSData, named by its "name" property, attached in the IODeviceTree plane, held by the
+ * registry alone.
+ */
+static void
+bb_device_tree_node(void)
+{
+	IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane);
+	IORegistryEntry *existing;
+	IOService *node = NULL;
+	bool ok = false;
+
+	if (root == NULL) {
+		IOLog("annibale-bb: no device tree root; no baseband node\n");
+		return;
+	}
+	existing = IORegistryEntry::fromPath("/" BBB_DT_NODE, gIODTPlane);
+	if (existing != NULL) {
+		existing->release();
+		root->release();
+		return;
+	}
+	node = OSTypeAlloc(IOService);
+	if (node != NULL && node->init()) {
+		node->setName(BBB_DT_NODE);
+		ok = true;
+		for (unsigned i = 0; ok && i < BBB_DT_PROPERTY_COUNT; i++) {
+			ok = node->setProperty(bbb_dt_baseband[i].name, const_cast<void *>(bbb_dt_baseband[i].value),
+			    bbb_dt_baseband[i].length);
+		}
+		ok = ok && node->attachToParent(root, gIODTPlane);
+	}
+	IOLog("annibale-bb: device tree node /" BBB_DT_NODE " %s\n", ok ? "made" : "NOT made");
+	OSSafeReleaseNULL(node);
+	root->release();
+}
+
+void
+annibale_bb_start(void)
+{
+	IOService *provider = IOService::getPlatform();
+	uint32_t enabled = 0, made = 0, wanted = 4u + BBB_CHANNEL_COUNT;
+
+	if (!PE_parse_boot_argn("bb", &enabled, sizeof(enabled)) || enabled == 0 || bb_published || provider == NULL) {
+		return;
+	}
+	bb_lock = IOLockAlloc();
+	bb_complete_call = thread_call_allocate(bb_complete, NULL);
+	if (bb_lock == NULL || bb_complete_call == NULL) {
+		IOLog("annibale-bb: no lock or thread call; not started\n");
+		return;
+	}
+	bbq_init(&bb_qmux, bb_find_server, NULL);
+	bbb_control_init(&bb_board);
+	made += bb_publish(OSTypeAlloc(AppleBaseband), provider, "AppleBasebandUserClient");
+	made += bb_publish(OSTypeAlloc(AppleBasebandPCIControl), provider, "AppleBasebandPCIControlUserClient");
+	for (uint32_t c = 0; c < BBB_CHANNEL_COUNT; c++) {
+		AppleBasebandPCIInterface *interface = OSTypeAlloc(AppleBasebandPCIInterface);
+		if (interface != NULL && interface->init() && interface->setup(c) && interface->attach(provider)) {
+			if (interface->start(provider)) {
+				interface->registerService();
+				made++;
+			} else {
+				interface->detach(provider);
+			}
+		}
+		OSSafeReleaseNULL(interface);
+	}
+	made += bb_publish(OSTypeAlloc(AppleBasebandPCIMAVPDPManager), provider, NULL);
+	made += bb_publish(OSTypeAlloc(AppleIPAppender), provider, "AppleIPAppenderUserClient");
+	bb_published = 1;
+	IOLog("annibale-bb: %u of %u services published (AppleBaseband, AppleBasebandPCIControl, %u channels, PDP manager, "
+	    "AppleIPAppender)\n", made, wanted, (unsigned)BBB_CHANNEL_COUNT);
+	/* the node sends CommCenter down the cellular path, which needs every one of these services */
+	if (made == wanted) {
+		bb_device_tree_node();
+	} else {
+		IOLog("annibale-bb: services missing; no device tree node /" BBB_DT_NODE "\n");
+	}
+}

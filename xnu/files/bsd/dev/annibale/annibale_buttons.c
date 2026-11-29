@@ -267,7 +267,7 @@ find_channel(struct peripheral *p, uint32_t channels)
 		ppid = (map >> 8) & 0xfff;
 		exact = ppid == p->ppid;
 		owner = rd(arb_cnfg + APID_OWNER(n)) & 7;
-		printf("buttons: channel %u is %#x (%s%s); written by system %u%s\n", n, ppid, p->name,
+		printf("spmi: channel %u is %#x (%s%s); written by system %u%s\n", n, ppid, p->name,
 		    exact ? "" : ", which is not the ppid the device tree gives", owner,
 		    (map & APID_INTERRUPTS) ? ", which also gets its interrupts" : "");
 		/* take the exact one; failing that prefer one ours to write; failing that the first */
@@ -280,11 +280,12 @@ find_channel(struct peripheral *p, uint32_t channels)
 		}
 	}
 	if (!p->found) {
-		printf("buttons: no channel of the arbiter is %s (slave %u, function %#x)\n", p->name, p->ppid >> 8, p->function);
+		printf("spmi: no channel of the arbiter is %s (slave %u, function %#x)\n", p->name, p->ppid >> 8, p->function);
 	}
 }
 
 #include "annibale_reboot_probe.inc"
+#include "annibale_pon_log.inc"
 
 /* ---- the two peripherals ------------------------------------------------------------------------- */
 
@@ -509,10 +510,12 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 
 	printf("buttons: step 1: map the PMIC arbiter (%#lx, %#lx, %#lx) and read its version\n", ARB_CORE_PHYS, ARB_CNFG_PHYS,
 	    ARB_OBSRV_PHYS);
-	arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
-	arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
+	if (arb_core == 0) {            /* annibale_pon_log() may have mapped them at boot */
+		arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
+		arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
+		arb_obsrvr = ml_io_map(ARB_OBSRV_PHYS, ARB_OBSRV_SIZE);
+	}
 	arb_chnls = ml_io_map(ARB_CHNLS_PHYS, ARB_CHNLS_SIZE);
-	arb_obsrvr = ml_io_map(ARB_OBSRV_PHYS, ARB_OBSRV_SIZE);
 	if (arb_core == 0 || arb_cnfg == 0 || arb_chnls == 0 || arb_obsrvr == 0) {
 		printf("buttons: the arbiter's windows cannot be mapped: no buttons\n");
 		goto out;

@@ -55,6 +55,7 @@ void annibale_haptic_init(void);        /* boot-arg hv_haptic=N: annibale's vibr
 void annibale_haptic_quiesce(void);     /* its driver module disabled: at the run's end and on a panic's way out */
 void annibale_buttons_init(void);       /* boot-arg buttons=1: annibale's keys, the PMIC's (bsd/dev/annibale_buttons.c) */
 void annibale_reboot_probe(void);       /* Explicit LK target preparation; enabled path returns to the loader. */
+void annibale_pon_log(void);            /* the PMK8550's power-on log, printed once at boot; boot-arg pon_log=0 skips it (annibale_pon_log.inc) */
 void annibale_battery_init(void);       /* boot-arg battery=1: annibale's BQ27Z561 battery gauge (bsd/dev/annibale_battery.c) */
 void annibale_torch_init(void);         /* boot-arg torch_secs=N: annibale's flashlight, the PMIC's flash module (bsd/dev/annibale_torch.c) */
 void annibale_torch_quiesce(void);      /* its light off: at the run's end and on a panic's way out */

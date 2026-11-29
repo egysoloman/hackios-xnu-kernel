@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host ASan+UBSan tests for annibale_adsp_fastrpc Stage 2 (SMMU, GLINK, INIT_CREATE, apps_std)."""
+"""Host ASan+UBSan tests for annibale_adsp_fastrpc Stage 2 (SMMU, GLINK, root attach, listener, apps_std)."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -79,7 +79,7 @@ static char g_open_name[32];
 static uint32_t g_intent_count = 0;
 static uint32_t g_intent_sizes[32];
 static uint32_t g_log_count = 0;
-static char g_logs[128][192];
+static char g_logs[128][320];
 static uint8_t g_smem[0x2000];
 
 struct tx_record {
@@ -389,7 +389,7 @@ int main(void) {
     assert(adsp_fastrpc_rx_chunk(GLINK_TX_DATA_CONT, 11u, 0u, q_sz, 0u, 100u, 0u));
     assert(adsp_fastrpc_rx_count == 2u);
 
-    /* 3. Missing remote intents trigger throttled GLINK_RX_INTENT_REQ, then INIT_CREATE_STATIC + listener. */
+    /* 3. Missing remote intents trigger throttled GLINK_RX_INTENT_REQ, then root attach + listener. */
     g_cmd2_req_count = 0;
     g_now_us_val = 100000ULL;
     adsp_fastrpc_service();
@@ -407,7 +407,7 @@ int main(void) {
     adsp_fastrpc_on_intent(11u, 102u, 512u);
     g_tx_rec_count = 0;
     adsp_fastrpc_service();
-    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_STATIC);
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_ROOT);
     assert(g_tx_rec_count == 1u && g_tx_recs[0].chunk == sizeof(struct fastrpc_wire_msg));
     adsp_fastrpc_on_tx_done(g_tx_recs[0].iid, true);
 
@@ -415,25 +415,78 @@ int main(void) {
     memcpy(&init_msg, g_tx_recs[0].payload, sizeof(init_msg));
     assert(init_msg.client_id == ADSP_FASTRPC_CLIENT_ID);
     assert(init_msg.handle == ADSP_FASTRPC_INIT_HANDLE);
-    assert(init_msg.sc == ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_RMID_INIT_CREATE_STATIC, 3, 0));
+    assert(init_msg.sc == ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_RMID_INIT_ATTACH, 1, 0));
+    assert((init_msg.ctx & 0xffu) == ADSP_FASTRPC_ROOT_PD);
     assert((init_msg.addr >> 32) == ADSP_FASTRPC_COMPUTE_SID);
     const struct fastrpc_remote_buf *rpra = (const struct fastrpc_remote_buf *)g_invoke_mem;
     const struct fastrpc_phy_page *pages = (const struct fastrpc_phy_page *)(
-        (const struct fastrpc_invoke_buf *)(rpra + 3) + 3);
-    assert(rpra[0].len == sizeof(struct fastrpc_init_create_static_inbuf));
-    assert(rpra[1].len == sizeof("sensorspd"));
-    assert(rpra[2].len == sizeof(struct fastrpc_phy_page));
+        (const struct fastrpc_invoke_buf *)(rpra + 1) + 1);
+    assert(rpra[0].len == sizeof(int32_t));
     assert((pages[0].addr >> 32) == ADSP_FASTRPC_COMPUTE_SID);
-    struct fastrpc_phy_page heap_arg;
-    memcpy(&heap_arg, g_invoke_mem + (uint32_t)(rpra[2].pv - (((uint64_t)ADSP_FASTRPC_COMPUTE_SID << 32) | g_fake_buf_pa)), sizeof(heap_arg));
-    assert(heap_arg.addr == g_fake_heap_pa && heap_arg.size == ADSP_FASTRPC_HEAP_SIZE);
+    int32_t attach_pid = 0;
+    memcpy(&attach_pid, g_invoke_mem + (uint32_t)(rpra[0].pv - (ADSP_FASTRPC_SID_HI | g_fake_buf_pa)), sizeof(attach_pid));
+    assert(attach_pid == ADSP_FASTRPC_CLIENT_ID);
 
-    /* INIT_CREATE_STATIC succeeds -> adsp_listener_init2 -> adsp_listener_next2 */
+    /* INIT_ATTACH(root) succeeds -> remotectl_open(adsp_default_listener1 URI) */
     struct fastrpc_wire_rsp rsp = { init_msg.ctx, 0, 0 };
+    feed_adsp_msg(&rsp, sizeof(rsp));
+    adsp_fastrpc_service();
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_REMOTECTL_OPEN);
+    adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
+
+    struct fastrpc_wire_msg open_msg;
+    memcpy(&open_msg, g_tx_recs[g_tx_rec_count - 1u].payload, sizeof(open_msg));
+    assert(open_msg.handle == ADSP_FASTRPC_REMOTECTL_HANDLE);
+    assert(open_msg.sc == ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_REMOTECTL_OPEN, 2, 2));
+    assert((open_msg.ctx & 0xffu) == ADSP_FASTRPC_ROOT_PD);
+    assert(rpra[0].len == 8u && rpra[1].len == sizeof(ADSP_FASTRPC_LISTENER_MOD));
+    assert(rpra[2].len == 8u && rpra[3].len == ADSP_FASTRPC_DLERR_MAX);
+    uint32_t open_prim[2] = { 0, 0 };
+    memcpy(open_prim, g_invoke_mem + (uint32_t)(rpra[0].pv - (ADSP_FASTRPC_SID_HI | g_fake_buf_pa)), 8u);
+    assert(open_prim[0] == sizeof(ADSP_FASTRPC_LISTENER_MOD) && open_prim[1] == ADSP_FASTRPC_DLERR_MAX);
+    /* adsp.b09 0xf03bc9c1: the only name under which the listener1 skel is in the static table. */
+    assert(strcmp((const char *)(g_invoke_mem +
+        (uint32_t)(rpra[1].pv - (ADSP_FASTRPC_SID_HI | g_fake_buf_pa))),
+        "file:///libadsp_default_listener1_skel.so?adsp_default_listener1_skel_handle_invoke&_modver=1.0") == 0);
+    assert(adsp_fastrpc_open_out_off != 0 && adsp_fastrpc_open_err_off != 0);
+    assert(adsp_fastrpc_open_out_off % 8u == 0 && adsp_fastrpc_open_err_off >= adsp_fastrpc_open_out_off + 8u);
+
+    /* The DSP answers with the module handle in out[0] -> adsp_default_listener_register (mid 2). */
+    uint32_t mod_handle_out[2] = { 0xd7u, 0u };
+    memcpy(g_invoke_mem + adsp_fastrpc_open_out_off, mod_handle_out, sizeof(mod_handle_out));
+    rsp.ctx = adsp_fastrpc_inflight_ctx;
+    rsp.retval = 0;
+    feed_adsp_msg(&rsp, sizeof(rsp));
+    adsp_fastrpc_service();
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_LISTENER_REGISTER);
+    assert(adsp_fastrpc_listener_mod_handle == 0xd7u);
+    adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
+    struct fastrpc_wire_msg reg_msg;
+    memcpy(&reg_msg, g_tx_recs[g_tx_rec_count - 1u].payload, sizeof(reg_msg));
+    assert(reg_msg.handle == 0xd7u);
+    assert(reg_msg.sc == ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_LISTENER_REGISTER, 0, 0));
+    /* Zero-scalar invokes still carry the metadata page (Linux fastrpc_get_args()). */
+    assert(reg_msg.addr == (ADSP_FASTRPC_SID_HI | g_fake_buf_pa) && reg_msg.size == ADSP_FASTRPC_PAGE_SIZE);
+
+    /* register succeeds -> adsp_listener_init2 -> adsp_listener_next2 */
+    rsp.ctx = adsp_fastrpc_inflight_ctx;
+    rsp.retval = 0;
     feed_adsp_msg(&rsp, sizeof(rsp));
     adsp_fastrpc_service();
     assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_LISTENER_INIT2);
     adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
+    struct fastrpc_wire_msg init2_msg;
+    memcpy(&init2_msg, g_tx_recs[g_tx_rec_count - 1u].payload, sizeof(init2_msg));
+    assert(init2_msg.handle == ADSP_FASTRPC_LISTENER_HANDLE);
+    assert(init2_msg.sc == ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_LISTENER_INIT2, 0, 0));
+    /* The root PD answers EBADPARM for handle 3/7 when addr is 0 (adsp.b09 0xf02612e4). */
+    assert(init2_msg.addr == (ADSP_FASTRPC_SID_HI | g_fake_buf_pa) && init2_msg.size == ADSP_FASTRPC_PAGE_SIZE);
+    {
+        const uint32_t *fdlist_crc = (const uint32_t *)g_invoke_mem;
+        for (uint32_t i = 0; i < (ADSP_FASTRPC_FDLIST_MAX * 8u + ADSP_FASTRPC_CRCLIST_MAX * 4u + 4u) / 4u; i++) {
+            assert(fdlist_crc[i] == 0u);
+        }
+    }
 
     rsp.ctx = adsp_fastrpc_inflight_ctx;
     rsp.retval = 0;
@@ -441,6 +494,10 @@ int main(void) {
     adsp_fastrpc_service();
     assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_LISTENER_NEXT2);
     adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
+    /* next2 blocks in the DSP until a reverse request exists, so it never times out. */
+    g_now_us_val += 2u * ADSP_FASTRPC_CTX_TIMEOUT_US;
+    adsp_fastrpc_service();
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_LISTENER_NEXT2 && adsp_fastrpc_inflight_ctx != 0);
 
     /* 4. Reverse RPC: apps_remotectl open("apps_std") */
     uint8_t sbuf_in[2048];
@@ -601,64 +658,68 @@ int main(void) {
     assert(!adsp_fastrpc_assign_heap(0xcdc00000ULL));
     assert(g_tz_call_count == 4u);
 
-    /* 11. sensorspd 0x80000484 tries SENSORS_PD (2) INIT_ATTACH(0,1,0) first, falling back to ROOT_PD (0) INIT_ATTACH(0,1,0). */
+    /* 11. Root-PD bringup edge cases: remotectl_open handle 0, register failure, deferred TX, timeout. */
+    /* Case 11a: remotectl_open answers retval 0, handle 0 and a dlopen error in out[0][1] (the
+     * mod_table_open miss seen on device) -> FAILED with code, text and stop reason logged. */
     init_mock_smmu();
     adsp_fastrpc_reset();
     g_tz_succeed_on_idx = 0u;
     g_tx_rec_count = 0;
+    g_now_us_val = 1000ULL;
     adsp_fastrpc_on_open("fastrpcglink-apps-dsp", 11u);
     adsp_fastrpc_on_open_ack(ADSP_FASTRPC_OUR_CID);
     adsp_fastrpc_on_intent(11u, 201u, 512u);
     adsp_fastrpc_on_intent(11u, 202u, 512u);
     adsp_fastrpc_on_intent(11u, 203u, 512u);
-    adsp_fastrpc_on_intent(11u, 204u, 512u);
     adsp_fastrpc_service();
-    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_STATIC);
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_ROOT);
     adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
-
-    /* Case 11a: sensorspd returns 0x80000484 -> SENSORS_PD (2) INIT_ATTACH(0,1,0) uses sid_hi=0 and pidA=1 -> listener uses SENSORS_PD (2). */
-    struct fastrpc_wire_rsp fb_rsp = { .ctx = adsp_fastrpc_inflight_ctx, .retval = (int32_t)0x80000484u };
+    struct fastrpc_wire_rsp fb_rsp = { .ctx = adsp_fastrpc_inflight_ctx, .retval = 0 };
     feed_adsp_msg(&fb_rsp, sizeof(fb_rsp));
     adsp_fastrpc_service();
-    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_SNS);
-    struct fastrpc_wire_msg wmsg;
-    memcpy(&wmsg, g_tx_recs[g_tx_rec_count - 1u].payload, sizeof(wmsg));
-    assert(wmsg.client_id == ADSP_FASTRPC_CLIENT_ID);
-    assert((wmsg.ctx & 0xffu) == ADSP_FASTRPC_SENSORS_PD);
-    assert(wmsg.handle == ADSP_FASTRPC_INIT_HANDLE);
-    assert(wmsg.sc == ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_RMID_INIT_ATTACH, 1, 0));
-    assert((wmsg.addr >> 32) == 0ULL && (wmsg.addr & 0xffffffffULL) == g_fake_buf_pa);
-    assert(wmsg.size == ADSP_FASTRPC_PAGE_SIZE);
-    const struct fastrpc_remote_buf *attach_pra = (const struct fastrpc_remote_buf *)g_invoke_mem;
-    const struct fastrpc_invoke_buf *attach_list = (const struct fastrpc_invoke_buf *)(attach_pra + 1);
-    const struct fastrpc_phy_page *attach_pages = (const struct fastrpc_phy_page *)(attach_list + 1);
-    assert(attach_pra[0].len == sizeof(int32_t) && attach_list[0].num == 1u && attach_list[0].pgidx == 0u);
-    assert((attach_pra[0].pv >> 32) == 0ULL);
-    assert((attach_pages[0].addr >> 32) == 0ULL && attach_pages[0].size == ADSP_FASTRPC_PAGE_SIZE);
-    int32_t pid_a = 0;
-    memcpy(&pid_a, g_invoke_mem + (uint32_t)(attach_pra[0].pv - g_fake_buf_pa), sizeof(pid_a));
-    assert(pid_a == 1);
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_REMOTECTL_OPEN);
     adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
-
+    const char dlerr_text[] = "module not found";
+    uint32_t open_fail_out[2] = { 0u, 0x80000406u };
+    memcpy(g_invoke_mem + adsp_fastrpc_open_out_off, open_fail_out, sizeof(open_fail_out));
+    memcpy(g_invoke_mem + adsp_fastrpc_open_err_off, dlerr_text, sizeof(dlerr_text));
+    uint32_t tx_before_open_fail = g_tx_rec_count;
     fb_rsp = (struct fastrpc_wire_rsp){ .ctx = adsp_fastrpc_inflight_ctx, .retval = 0 };
     feed_adsp_msg(&fb_rsp, sizeof(fb_rsp));
     adsp_fastrpc_service();
-    assert(adsp_fastrpc_active_pd == ADSP_FASTRPC_SENSORS_PD);
-    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_LISTENER_INIT2);
-    memcpy(&wmsg, g_tx_recs[g_tx_rec_count - 1u].payload, sizeof(wmsg));
-    assert(wmsg.client_id == ADSP_FASTRPC_CLIENT_ID);
-    assert((wmsg.ctx & 0xffu) == ADSP_FASTRPC_SENSORS_PD && wmsg.handle == ADSP_FASTRPC_LISTENER_HANDLE);
-    adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_FAILED);
+    assert(adsp_fastrpc_listener_mod_handle == 0u);
+    assert(g_tx_rec_count == tx_before_open_fail);
+    assert(strstr(g_logs[g_log_count - 2u], "handle=0 dlerr=") != NULL);
+    assert(strstr(g_logs[g_log_count - 2u], "0x80000406") != NULL);
+    assert(strstr(g_logs[g_log_count - 2u], "module not found") != NULL);
+    assert(strstr(g_logs[g_log_count - 1u], "bringup stopped at remotectl_open") != NULL);
 
+    /* Case 11a': a non-zero handle with a non-zero dlerr code is still a failed open. */
+    init_mock_smmu();
+    adsp_fastrpc_reset();
+    g_tx_rec_count = 0;
+    adsp_fastrpc_on_open("fastrpcglink-apps-dsp", 11u);
+    adsp_fastrpc_on_open_ack(ADSP_FASTRPC_OUR_CID);
+    adsp_fastrpc_on_intent(11u, 207u, 512u);
+    adsp_fastrpc_on_intent(11u, 208u, 512u);
+    adsp_fastrpc_service();
+    adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
     fb_rsp = (struct fastrpc_wire_rsp){ .ctx = adsp_fastrpc_inflight_ctx, .retval = 0 };
     feed_adsp_msg(&fb_rsp, sizeof(fb_rsp));
     adsp_fastrpc_service();
-    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_LISTENER_NEXT2);
-    memcpy(&wmsg, g_tx_recs[g_tx_rec_count - 1u].payload, sizeof(wmsg));
-    assert(wmsg.client_id == ADSP_FASTRPC_CLIENT_ID);
-    assert((wmsg.ctx & 0xffu) == ADSP_FASTRPC_SENSORS_PD && wmsg.handle == ADSP_FASTRPC_LISTENER_HANDLE);
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_REMOTECTL_OPEN);
+    adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
+    open_fail_out[0] = 0x55u;
+    memcpy(g_invoke_mem + adsp_fastrpc_open_out_off, open_fail_out, sizeof(open_fail_out));
+    tx_before_open_fail = g_tx_rec_count;
+    fb_rsp = (struct fastrpc_wire_rsp){ .ctx = adsp_fastrpc_inflight_ctx, .retval = 0 };
+    feed_adsp_msg(&fb_rsp, sizeof(fb_rsp));
+    adsp_fastrpc_service();
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_FAILED && adsp_fastrpc_listener_mod_handle == 0u);
+    assert(g_tx_rec_count == tx_before_open_fail);
 
-    /* Case 11b: single busy intent defers ROOT_PD fallback without premature FASTRPC_STAGE_FAILED until GLINK_INTENT/DONE_REUSE arrives. */
+    /* Case 11b: a single busy intent defers remotectl_open without a premature FASTRPC_STAGE_FAILED. */
     init_mock_smmu();
     adsp_fastrpc_reset();
     g_tx_rec_count = 0;
@@ -667,67 +728,76 @@ int main(void) {
     adsp_fastrpc_on_open_ack(ADSP_FASTRPC_OUR_CID);
     adsp_fastrpc_on_intent(11u, 205u, 512u);
     adsp_fastrpc_service();
-    adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
-    fb_rsp = (struct fastrpc_wire_rsp){ .ctx = adsp_fastrpc_inflight_ctx, .retval = (int32_t)0x80000484u };
-    feed_adsp_msg(&fb_rsp, sizeof(fb_rsp));
-    adsp_fastrpc_service();
-    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_SNS);
-    /* Intentionally withhold TX_DONE(205u) while 0x80000410 arrives -> triggers deferred FASTRPC_TX_ATTACH_ROOT. */
-    uint32_t tx_before_busy = g_tx_rec_count;
-    fb_rsp = (struct fastrpc_wire_rsp){ .ctx = adsp_fastrpc_inflight_ctx, .retval = (int32_t)0x80000410u };
-    feed_adsp_msg(&fb_rsp, sizeof(fb_rsp));
-    adsp_fastrpc_service();
-    assert(adsp_fastrpc_pending_tx == FASTRPC_TX_ATTACH_ROOT);
-    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_SNS);
-    assert(g_tx_rec_count == tx_before_busy);
-    assert(g_cmd2_last_cmd == GLINK_RX_INTENT_REQ && g_cmd2_last_p2 == sizeof(struct fastrpc_wire_msg));
-    /* Arrival of a 40-byte remote intent flushes ROOT_PD attach with COMPUTE_SID (0x1004). */
-    adsp_fastrpc_on_intent(11u, 206u, 40u);
-    adsp_fastrpc_service();
-    assert(adsp_fastrpc_pending_tx == FASTRPC_TX_NONE);
     assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_ROOT);
-    assert(g_tx_rec_count == tx_before_busy + 1u);
-    memcpy(&wmsg, g_tx_recs[g_tx_rec_count - 1u].payload, sizeof(wmsg));
-    assert(wmsg.client_id == ADSP_FASTRPC_CLIENT_ID);
-    assert((wmsg.ctx & 0xffu) == ADSP_FASTRPC_ROOT_PD);
-    assert(wmsg.sc == ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_RMID_INIT_ATTACH, 1, 0));
-    assert((wmsg.addr >> 32) == ADSP_FASTRPC_COMPUTE_SID);
-    assert((attach_pra[0].pv >> 32) == ADSP_FASTRPC_COMPUTE_SID);
-    adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
-    adsp_fastrpc_on_tx_done(205u, true);
+    /* Intentionally withhold TX_DONE(205u) while the attach reply arrives -> deferred remotectl_open. */
+    uint32_t tx_before_busy = g_tx_rec_count;
     fb_rsp = (struct fastrpc_wire_rsp){ .ctx = adsp_fastrpc_inflight_ctx, .retval = 0 };
     feed_adsp_msg(&fb_rsp, sizeof(fb_rsp));
     adsp_fastrpc_service();
-    assert(adsp_fastrpc_active_pd == ADSP_FASTRPC_ROOT_PD);
-    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_LISTENER_INIT2);
+    assert(adsp_fastrpc_pending_tx == FASTRPC_TX_REMOTECTL_OPEN);
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_ROOT);
+    assert(g_tx_rec_count == tx_before_busy);
+    assert(g_cmd2_last_cmd == GLINK_RX_INTENT_REQ && g_cmd2_last_p2 == sizeof(struct fastrpc_wire_msg));
+    /* Arrival of a 40-byte remote intent flushes the deferred remotectl_open with COMPUTE_SID (0x1004). */
+    adsp_fastrpc_on_intent(11u, 206u, 40u);
+    adsp_fastrpc_service();
+    assert(adsp_fastrpc_pending_tx == FASTRPC_TX_NONE);
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_REMOTECTL_OPEN);
+    assert(g_tx_rec_count == tx_before_busy + 1u);
+    struct fastrpc_wire_msg wmsg;
+    memcpy(&wmsg, g_tx_recs[g_tx_rec_count - 1u].payload, sizeof(wmsg));
+    assert(wmsg.client_id == ADSP_FASTRPC_CLIENT_ID);
+    assert((wmsg.ctx & 0xffu) == ADSP_FASTRPC_ROOT_PD);
+    assert(wmsg.handle == ADSP_FASTRPC_REMOTECTL_HANDLE);
+    assert((wmsg.addr >> 32) == ADSP_FASTRPC_COMPUTE_SID);
+    adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
+    adsp_fastrpc_on_tx_done(205u, true);
 
-    /* Case 11c: sensorspd, SENSORS_PD, and ROOT_PD all fail -> transitions cleanly to FASTRPC_STAGE_FAILED. */
+    /* Case 11c: adsp_default_listener_register failure stops cleanly at FASTRPC_STAGE_FAILED. */
+    mod_handle_out[0] = 0x1fu;
+    memcpy(g_invoke_mem + adsp_fastrpc_open_out_off, mod_handle_out, sizeof(mod_handle_out));
+    fb_rsp = (struct fastrpc_wire_rsp){ .ctx = adsp_fastrpc_inflight_ctx, .retval = 0 };
+    feed_adsp_msg(&fb_rsp, sizeof(fb_rsp));
+    adsp_fastrpc_service();
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_LISTENER_REGISTER);
+    assert(adsp_fastrpc_listener_mod_handle == 0x1fu);
+    adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
+    uint32_t tx_before_reg_fail = g_tx_rec_count;
+    fb_rsp = (struct fastrpc_wire_rsp){ .ctx = adsp_fastrpc_inflight_ctx, .retval = (int32_t)0x80000433u };
+    feed_adsp_msg(&fb_rsp, sizeof(fb_rsp));
+    adsp_fastrpc_service();
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_FAILED);
+    assert(g_tx_rec_count == tx_before_reg_fail);
+
+    /* Case 11c': a register call the DSP never answers ends in a logged FAILED, not a silent stall. */
     init_mock_smmu();
     adsp_fastrpc_reset();
     g_tx_rec_count = 0;
+    g_now_us_val = 5000ULL;
     adsp_fastrpc_on_open("fastrpcglink-apps-dsp", 11u);
     adsp_fastrpc_on_open_ack(ADSP_FASTRPC_OUR_CID);
     adsp_fastrpc_on_intent(11u, 210u, 512u);
     adsp_fastrpc_on_intent(11u, 211u, 512u);
-    adsp_fastrpc_on_intent(11u, 212u, 512u);
     adsp_fastrpc_service();
     adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
-    fb_rsp = (struct fastrpc_wire_rsp){ .ctx = adsp_fastrpc_inflight_ctx, .retval = (int32_t)0x80000484u };
+    fb_rsp = (struct fastrpc_wire_rsp){ .ctx = adsp_fastrpc_inflight_ctx, .retval = 0 };
     feed_adsp_msg(&fb_rsp, sizeof(fb_rsp));
     adsp_fastrpc_service();
-    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_SNS);
     adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
-    fb_rsp = (struct fastrpc_wire_rsp){ .ctx = adsp_fastrpc_inflight_ctx, .retval = (int32_t)0x80000410u };
+    mod_handle_out[0] = 0x2bu;
+    mod_handle_out[1] = 0u;
+    memcpy(g_invoke_mem + adsp_fastrpc_open_out_off, mod_handle_out, sizeof(mod_handle_out));
+    fb_rsp = (struct fastrpc_wire_rsp){ .ctx = adsp_fastrpc_inflight_ctx, .retval = 0 };
     feed_adsp_msg(&fb_rsp, sizeof(fb_rsp));
     adsp_fastrpc_service();
-    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_ROOT);
-    uint32_t tx_before_fail = g_tx_rec_count;
-    adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
-    fb_rsp = (struct fastrpc_wire_rsp){ .ctx = adsp_fastrpc_inflight_ctx, .retval = (int32_t)0x8000040eu };
-    feed_adsp_msg(&fb_rsp, sizeof(fb_rsp));
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_LISTENER_REGISTER);
+    g_now_us_val += ADSP_FASTRPC_CTX_TIMEOUT_US - 1u;
     adsp_fastrpc_service();
-    assert(adsp_fastrpc_stage == FASTRPC_STAGE_FAILED);
-    assert(g_tx_rec_count == tx_before_fail);
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_LISTENER_REGISTER);
+    g_now_us_val += 1u;
+    adsp_fastrpc_service();
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_FAILED && adsp_fastrpc_inflight_ctx == 0);
+    assert(strstr(g_logs[g_log_count - 1u], "bringup stopped at listener_register: no response") != NULL);
 
     /* Case 11d: pending deferred TX times out cleanly after ADSP_FASTRPC_CTX_TIMEOUT_US when no intent frees. */
     init_mock_smmu();
@@ -737,20 +807,17 @@ int main(void) {
     adsp_fastrpc_on_open_ack(ADSP_FASTRPC_OUR_CID);
     adsp_fastrpc_on_intent(11u, 220u, 512u);
     adsp_fastrpc_service();
-    adsp_fastrpc_on_tx_done(g_tx_recs[g_tx_rec_count - 1u].iid, true);
-    fb_rsp = (struct fastrpc_wire_rsp){ .ctx = adsp_fastrpc_inflight_ctx, .retval = (int32_t)0x80000484u };
+    assert(adsp_fastrpc_stage == FASTRPC_STAGE_WAIT_INIT_ROOT);
+    fb_rsp = (struct fastrpc_wire_rsp){ .ctx = adsp_fastrpc_inflight_ctx, .retval = 0 };
     feed_adsp_msg(&fb_rsp, sizeof(fb_rsp));
     adsp_fastrpc_service();
-    fb_rsp = (struct fastrpc_wire_rsp){ .ctx = adsp_fastrpc_inflight_ctx, .retval = (int32_t)0x80000410u };
-    feed_adsp_msg(&fb_rsp, sizeof(fb_rsp));
-    adsp_fastrpc_service();
-    assert(adsp_fastrpc_pending_tx == FASTRPC_TX_ATTACH_ROOT);
+    assert(adsp_fastrpc_pending_tx == FASTRPC_TX_REMOTECTL_OPEN);
     g_now_us_val += ADSP_FASTRPC_CTX_TIMEOUT_US;
     adsp_fastrpc_service();
     assert(adsp_fastrpc_pending_tx == FASTRPC_TX_NONE && adsp_fastrpc_stage == FASTRPC_STAGE_FAILED);
     assert(adsp_fastrpc_rx_has_space());
 
-    puts("PASS: annibale_adsp_fastrpc Stage 2 (SMMU, GLINK, INIT_CREATE/ATTACH, apps_std, ASan+UBSan)");
+    puts("PASS: annibale_adsp_fastrpc Stage 2 (SMMU, GLINK, root attach, default listener, apps_std)");
     return 0;
 }
 """
