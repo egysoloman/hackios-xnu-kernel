@@ -688,7 +688,7 @@ static struct hc_slot *
 hc_take(bool wait)
 {
 	struct hc_slot *s = NULL;
-	uint64_t t0 = mach_absolute_time();
+	uint64_t t0 = ufshc_power_busy();
 
 	lck_mtx_lock(&hc_lock);
 	hc_lock_ticks += mach_absolute_time() - t0;

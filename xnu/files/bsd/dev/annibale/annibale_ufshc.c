@@ -64,6 +64,7 @@
 #include <sys/sysctl.h>
 #include <vm/vm_kern.h>
 #include <vm/memory_types.h>
+#include <sys/annibale_rpmh.h>
 #include "annibale_ufshc.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -320,6 +321,7 @@ ufshc_dcache_sg_poc(uint64_t pa, uint32_t len, bool clean_only)
 	}
 }
 
+#include "annibale_ufshc_power.inc"
 #include "annibale_ufshc_rw.inc"
 #include "annibale_ufshc_intr.inc"
 
@@ -786,6 +788,7 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	hc_free = (uint32_t)(((1ULL << (slots + 1)) - 1) & ~1ULL);       /* slots 1..n */
 	hc_polled = slots + 1;
 	hc_usable = true;
+	ufshc_power_resident();
 	hc_say("ufs: native: usable: a list of %u slots at %llx (the loader's), reads in %u of them, %u KB each (the logical units reads may go to are set by annibale_ufs.c)%s\n",
 	    SLOTS, loader->area_pa, slots, hc_slot_buffer >> 10, hc_leave ? "; ufs_native_leave=1: the list is left in "
 	    "at the end, for the loader to take back" : "");

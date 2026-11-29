@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile battery sampling/publication and check temperature, failures, recovery and the charger state."""
+"""Compile battery sampling/publication and check temperature, failures, recovery, the charger state and limits."""
 import argparse
 from pathlib import Path
 import re
@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BATTERY = "xnu/files/bsd/dev/annibale/annibale_battery.c"
 STATE = "xnu/files/bsd/dev/annibale/annibale_battery_state.c"
 IOKIT = "xnu/files/iokit/Kernel/AnnibaleBattery.cpp"
-CASES = 35
+CASES = 38
 
 
 def function(source, name):
@@ -44,7 +44,9 @@ def build(revision):
         r"^static const uint32_t mca_kept\[MCA_KEPT\] = \{.*?\};", r"^enum chgr_state \{.*?\};",
         r"^struct mca_answer \{.*?\};", r"^struct charge_limits \{.*?\};",
         r"^static struct \{\n\tbool     applied_set;.*?\} pmic_glink_state;",
-        r"^struct charge_band \{.*?\};", r"^static const struct charge_band charge_bands\[\] = \{.*?\};")]
+        r"^struct charge_band \{.*?\};", r"^static const struct charge_band charge_bands\[\] = \{.*?\};",
+        r"^enum xm_charger_type \{.*?\};", r"^struct charge_input \{.*?\};",
+        r"^static const struct charge_input charge_inputs\[XM_TYPES\] = \{.*?\n\};", r"^struct charge_latch \{.*?\};")]
     code = r'''
 #include <cassert>
 #include <cstdint>
@@ -279,6 +281,10 @@ static void answer(uint32_t op, uint32_t property, uint32_t result, int32_t valu
     uint32_t message[70] = {owner, 1, op, property, result, 7, (uint32_t)value};
     annibale_pmic_glink_rx(message, sizeof(message));
 }
+static void answer_pdo(int32_t ma) {    /* the PDOs read: the first, vSafe5V, with MA */
+    uint32_t message[70] = {32778u, 1, 1, 0x21011, 0, 7, 5000, 5000, (uint32_t)ma};
+    annibale_pmic_glink_rx(message, sizeof(message));
+}
 static void usb_link(bool up) {     /* RUN_STOP with the link ON, or the link in suspend */
     dwc3[0x704 / 4] = up ? 0x80000000u : 0;
     dwc3[0x70c / 4] = up ? 0 : 3u << 18;
@@ -286,7 +292,8 @@ static void usb_link(bool up) {     /* RUN_STOP with the link ON, or the link in
 static void gauge(uint16_t rsoc, int16_t ma, uint16_t remaining, uint16_t full) {
     readings[0] = rsoc; readings[2] = (uint16_t)ma; readings[4] = remaining; readings[5] = full;
 }
-static void check_charger(int external, int status, int percent, bool full) {
+/* a sample at 25 C, 3900 mV; ICL and ICHG are what the charger is told, 100 mA until its type is known */
+static void check_charger(int external, int status, int percent, bool full, uint32_t icl = 100, uint32_t ichg = 100) {
     readings[3] = 2981; check_sample(2495, 25);
     assert(published.external == external && published.status == status);
     assert(published.percent_hundredths == percent * 100);
@@ -294,7 +301,8 @@ static void check_charger(int external, int status, int percent, bool full) {
     assert(flags["IsCharging"] == (status == 1));
     assert(flags["FullyCharged"] == full);
     assert(properties["AppleRawCurrentCapacity"] == readings[4] && properties["AppleRawMaxCapacity"] == readings[5]);
-    assert(last_limits_given && last_limits.enable && last_limits.fv_mv == 4480 && last_limits.ichg_ma == 3000);
+    assert(last_limits_given && last_limits.enable && last_limits.fv_mv == 4480 && last_limits.iterm_ma == 374);
+    assert(last_limits.icl_ma == icl && last_limits.ichg_ma == ichg);
 }
 /* what pmic_glink_poll_and_control() sent: (opcode, property, value) */
 static void check_sent(std::vector<sent> expected) {
@@ -456,15 +464,10 @@ int main(int argc, char **argv) {
         gauge(95, -50, 6080, 6397); usb_link(true); check_charger(1, 3, 98, false);
         usb_link(false); check_charger(0, 2, 98, false);
     } else if (which == 30) {
-        charge_limits l = {};
-        const unsigned bands[] = {7, 6, 9, 10, 3, 0, 1};
-        const int32_t at[] = {3645, 2500, 4900, 5600, 1000, -1000, 0};
-        const uint32_t fv[] = {4470, 4480, 4070, 4070, 4500, 4500, 4500}, ma[] = {3000, 3000, 3000, 0, 1376, 0, 535};
-        for (unsigned i = 0; i < 7; i++) {
+        const unsigned bands[] = {7, 6, 9, 10, 3, 0, 1, 1};
+        const int32_t at[] = {3645, 2500, 4900, 5600, 1000, -1000, 0, -900};
+        for (unsigned i = 0; i < 8; i++) {
             assert(charge_band_for(at[i], -1) == bands[i]);
-            charge_limits_for(bands[i], 4390, &l);
-            assert(l.fv_mv == fv[i] && l.iterm_ma == 344 && l.enable == (ma[i] != 0));
-            assert(!l.enable || l.ichg_ma == ma[i]);
         }
         /* hysteresis only on the way back to 23..35 C */
         assert(charge_band_for(4700, 9) == 9 && charge_band_for(4599, 9) == 8);
@@ -472,36 +475,42 @@ int main(int argc, char **argv) {
         assert(charge_band_for(5500, 9) == 10 && charge_band_for(3500, 6) == 7);
         assert(charge_band_for(3400, 7) == 7 && charge_band_for(3299, 7) == 6);
         assert(charge_band_for(350, 1) == 1 && charge_band_for(500, 1) == 2 && charge_band_for(-50, 2) == 1);
-        charge_limits_for(6, 4529, &l); assert(l.enable);
-        charge_limits_for(6, 4530, &l); assert(!l.enable);
     } else if (which == 31) {
-        const charge_limits cool = {true, 3000, 4480, 344}, warm = {true, 3000, 4470, 344}, hot = {false, 0, 4070, 344};
-        const sent chgr = {1, 0x2001, 0}, vbus = {1, 0x20002, 0};
+        const charge_limits cool = {true, 1500, 2000, 4480, 374}, warm = {true, 1500, 2000, 4470, 374};
+        const charge_limits hot = {false, 1500, 2000, 4070, 374}, sdp = {true, 500, 500, 4470, 374};
+        /* asked for on every sample: the first PDO, the charger's type and state, VBUS last */
+        const sent pdo = {1, 0x21011, 0}, type = {1, 0x2000c, 0}, chgr = {1, 0x2001, 0}, vbus = {1, 0x20002, 0};
         pmic_glink_poll_and_control(&cool); assert(sent_log.empty());      /* no DSP yet */
         annibale_pmic_glink_set_tx(record_tx);
         pmic_glink_poll_and_control(&cool);
-        check_sent({{2, 0x2003, 0}, {2, 0x2007, 4480}, {2, 0x2006, 344}, {2, 0x2019, 0},
-                    {2, 0x2008, 2500}, {2, 0x2005, 3000}, {2, 0x2003, 1}, chgr, vbus});
-        pmic_glink_poll_and_control(&cool); check_sent({chgr, vbus});
-        pmic_glink_poll_and_control(&cool); check_sent({chgr, vbus});
+        check_sent({{2, 0x2003, 0}, {2, 0x2007, 4480}, {2, 0x2006, 374}, {2, 0x2019, 0},
+                    {2, 0x2008, 1500}, {2, 0x2005, 2000}, {2, 0x2003, 1}, pdo, type, chgr, vbus});
+        pmic_glink_poll_and_control(&cool); check_sent({pdo, type, chgr, vbus});
+        pmic_glink_poll_and_control(&cool); check_sent({pdo, type, chgr, vbus});
         pmic_glink_poll_and_control(&cool);                                 /* every third sample, no pause */
-        check_sent({{2, 0x2007, 4480}, {2, 0x2006, 344}, {2, 0x2019, 0}, {2, 0x2008, 2500}, {2, 0x2005, 3000},
-                    {2, 0x2003, 1}, chgr, vbus});
+        check_sent({{2, 0x2007, 4480}, {2, 0x2006, 374}, {2, 0x2019, 0}, {2, 0x2008, 1500}, {2, 0x2005, 2000},
+                    {2, 0x2003, 1}, pdo, type, chgr, vbus});
         pmic_glink_poll_and_control(&warm);
-        check_sent({{2, 0x2003, 0}, {2, 0x2007, 4470}, {2, 0x2006, 344}, {2, 0x2019, 0}, {2, 0x2008, 2500},
-                    {2, 0x2005, 3000}, {2, 0x2003, 1}, chgr, vbus});
-        pmic_glink_poll_and_control(nullptr); check_sent({chgr, vbus});      /* no temperature */
+        check_sent({{2, 0x2003, 0}, {2, 0x2007, 4470}, {2, 0x2006, 374}, {2, 0x2019, 0}, {2, 0x2008, 1500},
+                    {2, 0x2005, 2000}, {2, 0x2003, 1}, pdo, type, chgr, vbus});
+        pmic_glink_poll_and_control(&sdp);                                  /* another type: at once, no pause */
+        check_sent({{2, 0x2007, 4470}, {2, 0x2006, 374}, {2, 0x2019, 0}, {2, 0x2008, 500}, {2, 0x2005, 500},
+                    {2, 0x2003, 1}, pdo, type, chgr, vbus});
+        assert(pmic_glink_state.mca[MCA_INPUT_CURR].sent == 500 && pmic_glink_state.mca[MCA_ICHG].sent == 500);
+        assert(pmic_glink_state.mca[MCA_CHG_ENABLE].sent == 1 && pmic_glink_state.mca[MCA_VTERM].sent == 4470);
+        pmic_glink_poll_and_control(nullptr); check_sent({pdo, type, chgr, vbus});    /* no temperature */
         pmic_glink_poll_and_control(&hot);
-        check_sent({{2, 0x2003, 0}, {2, 0x2007, 4070}, {2, 0x2006, 344}, {2, 0x2019, 0}, {2, 0x2008, 2500},
-                    {2, 0x2003, 0}, chgr, vbus});
+        check_sent({{2, 0x2003, 0}, {2, 0x2007, 4070}, {2, 0x2006, 374}, {2, 0x2019, 0}, {2, 0x2008, 1500},
+                    {2, 0x2003, 0}, pdo, type, chgr, vbus});
+        assert(pmic_glink_state.mca[MCA_CHG_ENABLE].sent == 0 && pmic_glink_state.mca[MCA_ICHG].sent == 500);
         battery_trace = 1; pmic_glink_poll_and_control(&hot);
         assert(sent_log.size() == MCA_KEPT && sent_log.back().property == 0x20002);
         for (const sent &request : sent_log) assert(request.opcode == 1);   /* reads only, 0x2015 among them */
         sent_log.clear(); battery_trace = 0;
         annibale_pmic_glink_set_tx(record_tx);                              /* the DSP's channel again */
         pmic_glink_poll_and_control(&warm);
-        check_sent({{2, 0x2003, 0}, {2, 0x2007, 4470}, {2, 0x2006, 344}, {2, 0x2019, 0},
-                    {2, 0x2008, 2500}, {2, 0x2005, 3000}, {2, 0x2003, 1}, chgr, vbus});
+        check_sent({{2, 0x2003, 0}, {2, 0x2007, 4470}, {2, 0x2006, 374}, {2, 0x2019, 0},
+                    {2, 0x2008, 1500}, {2, 0x2005, 2000}, {2, 0x2003, 1}, pdo, type, chgr, vbus});
     } else if (which == 29) {
         /* full as the phone shows it: 98.48% raw on a charger, the DSP not answering for the charger */
         fake_now = 1000; answer(1, 0x20002, 0, 5050000);
@@ -543,6 +552,95 @@ int main(int argc, char **argv) {
         glitch[7] = 2; readings[3] = 2981; check_sample(2495, 25);           /* CycleCount() can be 0xffff */
         assert(published.cycles == 0xffff);
         glitch[2] = 2; check_sample(2495, 25); assert(published.current_ua == -1000);   /* and Current() */
+    } else if (which == 35) {
+        /* the input and charge current limits by the charger's type, at 25 C below 4200 mV */
+        const int32_t types[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14, 15, 16, -1};
+        const uint32_t icl[] = {100, 500, 900, 1500, 1000, 1500, 1500, 1500, 1500, 1500, 500, 500, 1000, 500, 500};
+        const uint32_t ichg[] = {100, 500, 900, 2000, 1000, 2000, 2000, 2000, 2000, 2000, 500, 500, 1000, 500, 500};
+        for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+            charge_latch latch = {-1, false, false, false};
+            charge_limits l = {};
+            charge_limits_for(2500, 3900, types[i], 3000, &latch, &l);
+            assert(l.enable && l.icl_ma == icl[i] && l.ichg_ma == ichg[i] && l.fv_mv == 4480 && l.iterm_ma == 374);
+        }
+        /* PD, PD_VERIFY, PPS: in_pd up to the first PDO's current, 500 mA without one */
+        const int32_t pdo[] = {3000, 1500, 0};
+        const uint32_t pd_icl[] = {1600, 1500, 500};
+        for (int32_t type = 10; type <= 12; type++) {
+            for (unsigned i = 0; i < 3; i++) {
+                charge_latch latch = {-1, false, false, false};
+                charge_limits l = {};
+                charge_limits_for(2500, 3900, type, pdo[i], &latch, &l);
+                assert(l.enable && l.icl_ma == pd_icl[i] && l.ichg_ma == 3000);
+            }
+        }
+        /* through sample(): the type answered to an earlier sample decides while it is recent */
+        int32_t v = 0;
+        fake_now = 1000; answer(1, 0x20002, 0, 5100000); usb_link(false);
+        gauge(60, 500, 3600, 6000); check_charger(1, 1, 62, false);
+        answer(1, 0x2000c, 0, 1); check_charger(1, 1, 62, false, 500, 500);         /* a computer's port */
+        answer(1, 0x2000c, 0, 2); check_charger(1, 1, 62, false, 900, 900);
+        answer(1, 0x2000c, 0, 3); check_charger(1, 1, 62, false, 1500, 2000);       /* a charger */
+        answer(1, 0x2000c, 0, 10); check_charger(1, 1, 62, false, 500, 3000);       /* PD, no PDO yet */
+        answer_pdo(3000); assert(mca_recent(MCA_PDOS, &v) && v == 3000);
+        check_charger(1, 1, 62, false, 1600, 3000);
+        answer(1, 0x2000c, 3, 1); check_charger(1, 1, 62, false);                   /* refused: the type unknown */
+        answer(1, 0x2000c, 0, 3); check_charger(1, 1, 62, false, 1500, 2000);
+        fake_now += MCA_RECENT_NS + 1; answer(1, 0x20002, 0, 5100000);
+        check_charger(1, 1, 62, false);                                             /* the type too old */
+    } else if (which == 36) {
+        /* the band's current, float voltage and termination at 3900 and 4300 mV, on a charger */
+        const int32_t at[] = {-1000, -900, 0, 300, 800, 1300, 1800, 2300, 3500, 4000};
+        const uint32_t fv[] = {4500, 4500, 4500, 4500, 4500, 4500, 4480, 4480, 4470, 4460};
+        const uint32_t first[] = {0, 688, 688, 1376, 2000, 2000, 2000, 2000, 2000, 2000};
+        const uint32_t second[] = {0, 535, 535, 1032, 1376, 2000, 2000, 2000, 2000, 2000};
+        for (unsigned i = 0; i < 10; i++) {
+            charge_latch latch = {-1, false, false, false};
+            charge_limits l = {};
+            charge_limits_for(at[i], 3900, 3, 0, &latch, &l);
+            assert(l.enable == (first[i] != 0) && l.fv_mv == fv[i] && l.iterm_ma == 374);
+            assert(!l.enable || l.ichg_ma == first[i]);
+            latch = {-1, false, false, false};
+            charge_limits_for(at[i], 4300, 3, 0, &latch, &l);
+            assert(l.enable == (second[i] != 0) && l.fv_mv == fv[i] && (!l.enable || l.ichg_ma == second[i]));
+        }
+        /* 48..55 C below 3920 mV, 55 C and up */
+        charge_latch latch = {-1, false, false, false};
+        charge_limits l = {};
+        charge_limits_for(4800, 3900, 3, 0, &latch, &l); assert(l.enable && l.ichg_ma == 2000 && l.fv_mv == 4070);
+        latch = {-1, false, false, false};
+        charge_limits_for(5500, 3900, 3, 0, &latch, &l); assert(!l.enable && l.fv_mv == 4070 && l.iterm_ma == 374);
+        /* the second current above 4200 mV, the first again below 4150 mV, in 3..8 C */
+        latch = {-1, false, false, false};
+        const int32_t mv[] = {4100, 4200, 4201, 4151, 4150, 4149, 4200, 4250};
+        const uint32_t ma[] = {1376, 1376, 1032, 1032, 1032, 1376, 1376, 1032};
+        for (unsigned i = 0; i < 8; i++) {
+            charge_limits_for(500, mv[i], 3, 0, &latch, &l);
+            assert(l.enable && l.ichg_ma == ma[i] && latch.band == 2);
+        }
+        /* a new band starts by the voltage: 8..13 C from 10 C on the way up, at 4180 mV its first current */
+        charge_limits_for(999, 4180, 3, 0, &latch, &l); assert(latch.band == 2 && l.ichg_ma == 1032);
+        charge_limits_for(1000, 4180, 3, 0, &latch, &l); assert(latch.band == 3 && l.ichg_ma == 2000);
+    } else if (which == 37) {
+        /* 48..55 C: stopped from 4050 mV until below 3920 mV, and no more once a cooler band takes over */
+        charge_latch latch = {-1, false, false, false};
+        charge_limits l = {};
+        const int32_t mv[] = {4049, 4050, 3920, 3919, 4049, 4060};
+        const bool on[] = {true, false, false, true, true, false};
+        for (unsigned i = 0; i < 6; i++) {
+            charge_limits_for(5000, mv[i], 3, 0, &latch, &l);
+            assert(l.enable == on[i] && l.fv_mv == 4070 && l.ichg_ma == 2000);
+        }
+        charge_limits_for(4600, 4060, 3, 0, &latch, &l); assert(!l.enable && latch.band == 9);
+        charge_limits_for(4599, 4060, 3, 0, &latch, &l); assert(l.enable && latch.band == 8 && l.fv_mv == 4460);
+        /* VBAT OVP: stopped above 4545 mV until 4480 mV */
+        latch = {-1, false, false, false};
+        const int32_t ovp_mv[] = {4545, 4546, 4481, 4480, 4530};
+        const bool ovp_on[] = {true, false, false, true, true};
+        for (unsigned i = 0; i < 5; i++) {
+            charge_limits_for(2500, ovp_mv[i], 3, 0, &latch, &l);
+            assert(l.enable == ovp_on[i] && l.ichg_ma == 2000);
+        }
     } else {
         /* the raw charge at the edges of the shown 99% and 100%, and what is published with it */
         assert(shown_percent(6092, 6397, 96) == 99 && shown_percent(6205, 6397, 97) == 99);

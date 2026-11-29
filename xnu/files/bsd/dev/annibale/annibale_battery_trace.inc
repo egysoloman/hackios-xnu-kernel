@@ -18,8 +18,9 @@
  *   dctl dsts     DWC3 DCTL and DSTS
  *   pPPID=        registers 0x06..0x0b, 0x10 and 0x46 of PMIH010X 0x726, CHGR by piano_mca.c's charge
  *                 enable at 0x2646 (0x06 the charger state); "--" for a failed read
- *   PROP=V/R/MS   each kept MCA property's last read: value, result, age in ms
- *   wPROP=R       the result of the last write to that property
+ *   PROP=V/R/MS   each kept MCA property's last read: value, result, age in ms (of 21011 the first
+ *                 PDO's current in mA)
+ *   wPROP=V/R     the last write to that property: the value sent, the DSP's result
  *   ffff taken    since boot: gauge words read as 0xffff and read again, and line changes that found a
  *                 gauge pin switched to another function (gauge_word(), line())
  *   refused       requests the DSP channel refused since boot
@@ -207,7 +208,8 @@ battery_trace_sample(const uint16_t *values, const uint16_t *traced, const struc
 			    mca[i].result, ns / NSEC_PER_MSEC);
 		}
 		if (mca[i].written_at != 0) {
-			used += scnprintf(line + used, sizeof(line) - used, " w%x=%u", mca_kept[i], mca[i].written);
+			used += scnprintf(line + used, sizeof(line) - used, " w%x=%u/%u", mca_kept[i], mca[i].sent,
+			    mca[i].written);
 		}
 	}
 	used += scnprintf(line + used, sizeof(line) - used, " ffff=%u taken=%u refused=%u\n", gauge_ffff, pins_taken,

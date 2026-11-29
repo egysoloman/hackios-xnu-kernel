@@ -272,6 +272,7 @@ hc_watchdog(__unused void *parm, __unused wait_result_t wr)
 		if (hc_dead || hc_closed) {
 			break;
 		}
+		ufshc_power_idle();
 
 		uint32_t active = os_atomic_load(&hc_active_slots, acquire);
 		if (active == 0) {

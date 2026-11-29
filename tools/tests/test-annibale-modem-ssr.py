@@ -11,6 +11,7 @@ ANNIBALE = ROOT / "xnu/files/bsd/dev/annibale"
 modem_src = (ANNIBALE / "annibale_modem.c").read_text()
 boot_inc = (ANNIBALE / "annibale_modem_boot.inc").read_text()
 ssr_inc = (ANNIBALE / "annibale_modem_ssr.inc").read_text()
+proxy_inc = (ANNIBALE / "annibale_modem_proxy.inc").read_text()
 
 
 def between(text, start, end):
@@ -20,11 +21,13 @@ def between(text, start, end):
 # Wiring in the production sources.
 assert modem_src.count('#include "annibale_modem_ssr.inc"') == 1
 assert modem_src.index('#include "annibale_modem_svc.inc"') < modem_src.index('#include "annibale_modem_ssr.inc"')
-assert 'static bool mpss_proxy_mss, mpss_proxy_ce0, mpss_dsm_assigned;' in modem_src
+assert 'static bool mpss_dsm_assigned;' in modem_src
+assert modem_src.index('#include "annibale_modem_proxy.inc"') < modem_src.index('#include "annibale_modem_boot.inc"')
 loop = between(modem_src, "modem_worker_thread(__unused void *arg", "/* ---- /dev/annibale-modem character device")
 assert loop.index("modem_worker_glink_tick(") < loop.index("modem_ssr_tick();")
 bringup = between(boot_inc, "static void\nmodem_bringup_sequence(", "static void mpss_glink_poll_rx(void);")
-assert "mpss_proxy_mss = mss_ok;" in bringup and "mpss_proxy_ce0 = ce0_ok;" in bringup
+assert "uint32_t proxies = mpss_take_proxy_votes();" in bringup
+assert 'annibale_rpmh_arc_vote(' not in bringup and 'annibale_rpmh_bcm_vote(' not in bringup
 assert bringup.index("if (!mpss_dsm_assigned) {") < bringup.index("annibale_tz_assign_mem(MPSS_DSM1_MEM_PHYS")
 assert bringup.index("smp2p_mpss_read_slave(&smp2p_prev, NULL);") < bringup.index("annibale_tz_pas_auth_reset_detail(fw_pas")
 assert "uint32_t rose = val & ~smp2p_prev;" in bringup and "(rose & SMP2P_MPSS_READY) != 0" in bringup
@@ -156,7 +159,20 @@ static unsigned sysctl_syncs;
 static void modem_sync_sysctls(void) {{ assert(modem_lock == 1); sysctl_syncs++; }}
 static struct {{ bool open; uint32_t part_idx, rd_ops, wr_ops; }} rmtfs_callers[RMTFS_MAX_CALLERS];
 
-static bool mpss_proxy_mss, mpss_proxy_ce0;
+#define ANNIBALE_RPMPD_LEVEL_NOM_L1     320u
+#define ANNIBALE_RPMPD_LEVEL_TURBO      384u
+#define ANNIBALE_RPMH_CLIENT_MODEM      1u
+static bool annibale_rpmh_arc_request(uint32_t client, const char *n, uint32_t lv) {{
+    assert(client == ANNIBALE_RPMH_CLIENT_MODEM); ev("arc %s %u", n, lv); return true;
+}}
+static bool annibale_rpmh_bcm_request(uint32_t client, const char *n, uint32_t x, uint32_t y, bool keep) {{
+    assert(client == ANNIBALE_RPMH_CLIENT_MODEM); ev("bcm %s %u %u%s", n, x, y, keep ? " keepalive" : ""); return true;
+}}
+static uint32_t annibale_rpmh_bcm_kbps(const char *n, uint64_t kbps, uint32_t divisor) {{
+    (void)n; assert(kbps == 1600000u && divisor == 0); return 42u;
+}}
+{proxy_inc}
+#define ALL_PROXIES ((1u << MPSS_PROXY_VOTES) - 1u)
 {flags_decl}
 static void modem_sleep_ms(uint32_t ms) {{ ev("sleep %u", ms); }}
 
@@ -179,13 +195,11 @@ static int64_t annibale_tz_pas_shutdown(uint32_t pas, uint64_t *res1) {{
     return 0;
 }}
 static bool annibale_aoss_send_msg(const char *m) {{ ev("aoss %s", strstr(m, "val: off") ? "off" : "on"); return true; }}
-static bool annibale_rpmh_arc_vote(const char *n, uint32_t lv) {{ ev("arc %s %u", n, lv); return true; }}
-static bool annibale_rpmh_bcm_vote(const char *n, uint64_t bw, uint32_t raw) {{ ev("bcm %s %llu %u", n, (unsigned long long)bw, raw); return true; }}
 static bool bringup_starts = true;
 static void modem_bringup_sequence(void) {{
     ev("bringup");
     mpss_pas_fw_authed = mpss_pas_dtb_authed = bringup_starts;
-    mpss_proxy_mss = mpss_proxy_ce0 = true;
+    mpss_proxy_held = ALL_PROXIES;
     mpss_running = bringup_starts;
 }}
 
@@ -210,7 +224,7 @@ static void running_state(void) {{
     mpss_pas_fw_authed = mpss_pas_dtb_authed = true;
     mpss_running = true;
     mpss_crashed = mpss_offline = mpss_stopping = false;
-    mpss_proxy_mss = mpss_proxy_ce0 = true;
+    mpss_proxy_held = ALL_PROXIES;
     mpss_glink.ready = mpss_glink.ipcrtr_open = true;
     mpss_glink.rx_count = 41u;
     mpss_glink.tx_count = 17u;
@@ -256,21 +270,28 @@ int main(void) {{
     assert(smp2p_reads == reads && sv == 0x107u);
     mpss_offline = false;
 
-    /* 3. Handover: the MSS rail and crypto votes go once MPSS is up and has raised handover; not before. */
+    /* 3. Proxy votes in, as qcom_q6v5_prepare()/adsp_start(); out at handover once MPSS is up, not before. */
+    n_events = 0;
+    mpss_proxy_held = 0;
+    assert(mpss_take_proxy_votes() == ALL_PROXIES && n_events == 5);
+    const char *taken[] = {{ "arc cx.lvl 384", "arc mss.lvl 320", "bcm CE0 42 42", "bcm SH0 42 42 keepalive", "bcm MC0 42 42 keepalive" }};
+    for (unsigned i = 0; i < 5; i++) assert(strcmp(events[i], taken[i]) == 0);
     running_state();
     set_theirs(SMP2P_SSR_ACK, 0u, 0x2u);
     modem_ssr_tick();
-    assert(n_events == 0 && mpss_proxy_mss && mpss_proxy_ce0);
+    assert(n_events == 0 && mpss_proxy_held == ALL_PROXIES);
     mpss_running = false;
     set_theirs(SMP2P_SSR_ACK, 0u, 0x6u);
     modem_ssr_tick();
     assert(n_events == 0);
     mpss_running = true;
     modem_ssr_tick();
-    assert(n_events == 2 && strcmp(events[0], "arc mss.lvl 0") == 0 && strcmp(events[1], "bcm CE0 0 0") == 0);
-    assert(!mpss_proxy_mss && !mpss_proxy_ce0 && strstr(last_log, "handover, proxy votes dropped: mss.lvl=1 CE0=1"));
+    const char *dropped[] = {{ "arc cx.lvl 0", "arc mss.lvl 0", "bcm CE0 0 0", "bcm SH0 0 0 keepalive", "bcm MC0 0 0 keepalive" }};
+    assert(n_events == 5);
+    for (unsigned i = 0; i < 5; i++) assert(strcmp(events[i], dropped[i]) == 0);
+    assert(mpss_proxy_held == 0 && strstr(last_log, "handover, proxy votes dropped: cx.lvl=1 mss.lvl=1 CE0=1 SH0=1 MC0=1"));
     modem_ssr_tick();
-    assert(n_events == 2);
+    assert(n_events == 5);
 
     /* 4. Crash of a running MPSS: Linux rproc_stop order, then a restart. */
     running_state();
@@ -286,7 +307,8 @@ int main(void) {{
     modem_ssr_tick();
     const char *order[] = {{
         "bb reset", "qrtr bye", "attach 0 none", "PAS_SHUTDOWN 4", "sleep 100", "PAS_SHUTDOWN 4", "sleep 100",
-        "PAS_SHUTDOWN 4", "PAS_SHUTDOWN 38", "aoss off", "arc mss.lvl 0", "bcm CE0 0 0", "lock<-0", "bringup",
+        "PAS_SHUTDOWN 4", "PAS_SHUTDOWN 38", "aoss off", "arc cx.lvl 0", "arc mss.lvl 0", "bcm CE0 0 0",
+        "bcm SH0 0 0 keepalive", "bcm MC0 0 0 keepalive", "lock<-0", "bringup",
     }};
     assert(n_events == sizeof(order) / sizeof(order[0]));
     for (unsigned i = 0; i < n_events; i++) assert(strcmp(events[i], order[i]) == 0);
@@ -304,11 +326,11 @@ int main(void) {{
 
     /* 5. After handover the crash drops nothing more; an SMEM lock held by another host stays. */
     running_state();
-    mpss_proxy_mss = mpss_proxy_ce0 = false;
+    mpss_proxy_held = 0;
     mock_tcsr_lock = 1u;
     mpss_crashed = true;
     modem_ssr_tick();
-    assert(find_ev("arc mss.lvl 0") < 0 && find_ev("bcm CE0 0 0") < 0 && find_ev("lock<-0") < 0 && mock_tcsr_lock == 1u);
+    assert(find_ev("arc cx.lvl 0") < 0 && find_ev("bcm MC0 0 0 keepalive") < 0 && find_ev("lock<-0") < 0 && mock_tcsr_lock == 1u);
     assert(find_ev("aoss off") >= 0 && find_ev("bringup") >= 0 && mpss_restart_count == 2);
 
     /* 6. The restarts per boot are bounded; past them MPSS is left off and the worker stops polling it. */
@@ -351,9 +373,9 @@ int main(void) {{
     mpss_crashed = true;
     modem_ssr_tick();
     int b = find_ev("bringup");
-    assert(b >= 0 && (unsigned)b + 4u == n_events && strcmp(events[b + 1], "aoss off") == 0);
-    assert(strcmp(events[b + 2], "arc mss.lvl 0") == 0 && strcmp(events[b + 3], "bcm CE0 0 0") == 0);
-    assert(mpss_offline && !mpss_proxy_mss && !mpss_proxy_ce0 && strstr(last_log, "did not start the image; left off"));
+    assert(b >= 0 && (unsigned)b + 7u == n_events && strcmp(events[b + 1], "aoss off") == 0);
+    assert(strcmp(events[b + 2], "arc cx.lvl 0") == 0 && strcmp(events[b + 6], "bcm MC0 0 0 keepalive") == 0);
+    assert(mpss_offline && mpss_proxy_held == 0 && strstr(last_log, "did not start the image; left off"));
 
     printf("ok  test-annibale-modem-ssr (SMP2P SSR ack, err-fatal edge, handover, crash stop order, bounded restart)\n");
     return 0;

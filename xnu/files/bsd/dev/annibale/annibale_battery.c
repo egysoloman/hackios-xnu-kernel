@@ -2,7 +2,7 @@
  * annibale: TI BQ27Z561 at 0x55 on QUP1 SE5, SDA=GPIO52, SCL=GPIO53.
  * Read standard commands with open-drain GPIO and restore both pins after each
  * sample. The gauge's configuration remains firmware-owned; the DSP's charger gets its
- * limits by battery temperature from Xiaomi's table (charge_bands).
+ * limits by battery temperature and charger type from Xiaomi's tables (charge_bands, charge_inputs).
  * Sources: live Android DT/driver and TI SLUUBO7 chapters 10 and 13.
  * The battery trace (kern.annibale.battery_trace) is in annibale_battery_trace.inc.
  */
@@ -101,7 +101,8 @@ static vm_offset_t arb_core, arb_cnfg, arb_obsrvr;
 #define MCA_PROP_PACK_TBAT      0x202au         /* 4B: deg C or 0.1 C */
 #define MCA_PROP_VBUS_UV        0x20002u        /* 4B: uV (> 4000000 means VBUS present) */
 #define MCA_PROP_IBUS_UA        0x20004u        /* 4B: uA */
-#define MCA_PROP_USB_REAL_TYPE  0x2000cu        /* 4B: real charger type */
+#define MCA_PROP_USB_REAL_TYPE  0x2000cu        /* 4B: the charger's type, enum xm_charger_type */
+#define MCA_PROP_PDOS           0x21011u        /* the PD source's PDOs, 3 x 4B each: min mV, max mV, max mA */
 
 struct pmic_mca_request {
 	uint32_t owner;
@@ -114,20 +115,21 @@ struct pmic_mca_request {
 
 /*
  * The MCA properties whose answers are kept. The first MCA_POLLED are asked for on every sample; a
- * battery trace (annibale_battery_trace.inc) asks for all of them. The enumerations of CHG_TYPE and the
- * charger types are not known, so they are kept as the DSP answers them and decide nothing.
+ * battery trace (annibale_battery_trace.inc) asks for all of them. The enumeration of CHG_TYPE is not
+ * known, so it is kept as the DSP answers it and decides nothing. Of MCA_PDOS the first PDO's current
+ * is kept, the vSafe5V one of every PD source.
  */
 enum {
-	MCA_VBUS, MCA_CHG_STATUS, MCA_IBUS, MCA_USB_REAL_TYPE, MCA_CHG_TYPE, MCA_CHG_ENABLE,
+	MCA_VBUS, MCA_CHG_STATUS, MCA_USB_REAL_TYPE, MCA_PDOS, MCA_IBUS, MCA_CHG_TYPE, MCA_CHG_ENABLE,
 	MCA_INPUT_SUSPEND, MCA_INPUT_CURR, MCA_ICHG, MCA_ITERM, MCA_VTERM, MCA_AICL_CONT_THD, MCA_AICL_STATUS,
 	MCA_PACK_VBAT, MCA_PACK_IBAT, MCA_PACK_TBAT, MCA_KEPT
 };
-#define MCA_POLLED              2
+#define MCA_POLLED              4
 static const uint32_t mca_kept[MCA_KEPT] = {
-	MCA_PROP_VBUS_UV, MCA_PROP_CHG_STATUS, MCA_PROP_IBUS_UA, MCA_PROP_USB_REAL_TYPE, MCA_PROP_CHG_TYPE,
-	MCA_PROP_CHG_ENABLE, MCA_PROP_INPUT_SUSPEND, MCA_PROP_INPUT_CURR, MCA_PROP_ICHG, MCA_PROP_ITERM,
-	MCA_PROP_VTERM, MCA_PROP_AICL_CONT_THD, MCA_PROP_AICL_STATUS, MCA_PROP_PACK_VBAT, MCA_PROP_PACK_IBAT,
-	MCA_PROP_PACK_TBAT
+	MCA_PROP_VBUS_UV, MCA_PROP_CHG_STATUS, MCA_PROP_USB_REAL_TYPE, MCA_PROP_PDOS, MCA_PROP_IBUS_UA,
+	MCA_PROP_CHG_TYPE, MCA_PROP_CHG_ENABLE, MCA_PROP_INPUT_SUSPEND, MCA_PROP_INPUT_CURR, MCA_PROP_ICHG,
+	MCA_PROP_ITERM, MCA_PROP_VTERM, MCA_PROP_AICL_CONT_THD, MCA_PROP_AICL_STATUS, MCA_PROP_PACK_VBAT,
+	MCA_PROP_PACK_IBAT, MCA_PROP_PACK_TBAT
 };
 
 /*
@@ -144,16 +146,20 @@ struct mca_answer {
 	int32_t  value;         /* of the last read that succeeded */
 	uint32_t result;        /* of the last read, 0 for success */
 	uint64_t at;            /* mach_absolute_time() of the last read's answer, 0 before the first */
+	uint32_t sent;          /* value of the last write */
 	uint32_t written;       /* result of the last write */
 	uint64_t written_at;
 };
 /* A VBUS answer older than this no longer says whether a supply is there: two samples and a margin. */
 #define MCA_RECENT_NS           (12ULL * NSEC_PER_SEC)
 
-/* What the charger is told: charge enable (0x2003), current (0x2005), float voltage and termination. */
+/*
+ * What the charger is told: charge enable (0x2003), input current (0x2008), charge current (0x2005),
+ * float voltage (0x2007) and termination current (0x2006).
+ */
 struct charge_limits {
 	bool     enable;
-	uint32_t ichg_ma, fv_mv, iterm_ma;
+	uint32_t icl_ma, ichg_ma, fv_mv, iterm_ma;
 };
 
 static struct {
@@ -386,7 +392,7 @@ annibale_pmic_glink_set_tx(int (*tx_fn)(const void *data, uint32_t len))
 void
 annibale_pmic_glink_rx(const void *data, uint32_t len)
 {
-	uint32_t header[7];
+	uint32_t header[9];
 
 	if (data == NULL || len < 16) {
 		return;
@@ -399,8 +405,11 @@ annibale_pmic_glink_rx(const void *data, uint32_t len)
 
 	lck_mtx_lock(&pmic_glink_lock);
 	uint64_t now = mach_absolute_time();
-	/* Xiaomi MCA 280-byte response: owner, type, opcode(1=read,2=write), property, result, seq, value */
-	if (len >= 28) {
+	/*
+	 * Xiaomi MCA 280-byte response: owner, type, opcode(1=read,2=write), property, result, seq, value
+	 * (256 bytes, of MCA_PROP_PDOS the first PDO's min mV, max mV and max mA)
+	 */
+	if (len >= sizeof(header)) {
 		memcpy(header, data, sizeof(header));
 		uint32_t type = header[1];
 		uint32_t op = header[2];
@@ -418,7 +427,7 @@ annibale_pmic_glink_rx(const void *data, uint32_t len)
 					answer->result = header[4];
 					answer->at = now;
 					if (header[4] == 0) {
-						answer->value = (int32_t)header[6];
+						answer->value = (int32_t)header[mca_kept[i] == MCA_PROP_PDOS ? 8 : 6];
 					}
 				}
 				break;
@@ -464,6 +473,12 @@ pmic_glink_mca_send_buf(uint32_t opcode, uint32_t property, const void *buf, uin
 	req.seq = ++pmic_glink_state.seq;
 	if (opcode == BATTMGR_OP_CHG_CTRL && buf != NULL && buf_len > 0 && buf_len <= sizeof(req.data)) {
 		memcpy(req.data, buf, buf_len);
+		for (unsigned i = 0; i < MCA_KEPT; i++) {
+			if (mca_kept[i] == property) {
+				pmic_glink_state.mca[i].sent = 0;
+				memcpy(&pmic_glink_state.mca[i].sent, buf, buf_len < 4 ? buf_len : 4);
+			}
+		}
 	}
 	lck_mtx_unlock(&pmic_glink_lock);
 
@@ -480,42 +495,99 @@ pmic_glink_mca_send(uint32_t opcode, uint32_t property, uint32_t write_val)
 
 /*
  * Buck charging by battery temperature, from the CN normal table of MiCode kernel_devicetree
- * annibale-charger-common.dtsi (mca_buckchg_jeita jeita_para; the gauge's 7100 mAh design capacity is
- * the CN cell's): the range in degrees C, the hysteresis to leave it, the charge current (the lower
- * stage, from 4200 mV, where the table has two), float voltage and termination current. Android's MCA
- * writes these; without them the DSP's charger floats at its own default (CV at 4390 mV on the gauge,
- * s1129 at 36 C). A current of 0 stops charging. The input current limit stays CHARGE_ICL_MA.
+ * annibale-charger-common.dtsi (mca_buckchg_jeita jeita_para with its para_* voltage stages; the gauge's
+ * 7100 mAh design capacity is the CN cell's): the range in degrees C, the hysteresis to leave it, the
+ * charge current up to CHARGE_STAGE_MV and above it, float voltage and termination current. A current
+ * of 0 stops charging. Android's MCA writes these; without them the DSP's charger floats at its own
+ * default (CV at 4390 mV on the gauge, s1129 at 36 C).
  */
-#define CHARGE_ICL_MA           2500u
-#define CHARGE_ICHG_MA          3000u   /* at most; the table allows more from 13 to 55 C */
-#define CHARGE_VBAT_OVP_MV      4530    /* mca_vbat_ovp_mon vbat_ovp_threshold_normal */
 #define CHARGE_BAND_MIDDLE      6       /* 23..35 C, the band the others are restrictions of */
+#define CHARGE_STAGE_MV         4200    /* para_*: the first current up to this battery voltage */
+#define CHARGE_STAGE_HYST_MV    50      /* vbat_low_hyst, vbat_low_cold_hyst: back to the first current */
+#define CHARGE_ITERM_COMP_MA    30      /* pmic_iterm_compensation (pmic_fv_compensation is 0) */
 
 struct charge_band {
 	int8_t   low_c, high_c;         /* [low_c, high_c) */
 	uint8_t  low_hys_c, high_hys_c;
-	uint16_t ma, fv_mv, iterm_ma;
+	uint16_t ma, staged_ma, fv_mv, iterm_ma;
 };
 
 static const struct charge_band charge_bands[] = {
-	{ INT8_MIN, -9, 0, 0,     0, 4500, 344 },
-	{ -9,        3, 1, 2,   535, 4500, 344 },
-	{  3,        8, 1, 2,  1032, 4500, 344 },
-	{  8,       13, 1, 2,  1376, 4500, 344 },
-	{ 13,       18, 1, 2,  6880, 4500, 344 },
-	{ 18,       23, 2, 0, 12400, 4480, 344 },
-	{ 23,       35, 2, 0, 17600, 4480, 344 },
-	{ 35,       40, 2, 0, 17600, 4470, 344 },
-	{ 40,       48, 2, 0, 17600, 4460, 344 },
-	{ 48,       55, 2, 2,  3440, 4070, 344 },
-	{ 55, INT8_MAX, 2, 2,     0, 4070, 344 },
+	{ INT8_MIN, -9, 0, 0,     0,     0, 4500, 344 },
+	{ -9,        3, 1, 2,   688,   535, 4500, 344 },
+	{  3,        8, 1, 2,  1376,  1032, 4500, 344 },
+	{  8,       13, 1, 2,  2064,  1376, 4500, 344 },
+	{ 13,       18, 1, 2,  8256,  6880, 4500, 344 },
+	{ 18,       23, 2, 0, 12400, 12400, 4480, 344 },
+	{ 23,       35, 2, 0, 17600, 17600, 4480, 344 },
+	{ 35,       40, 2, 0, 17600, 17600, 4470, 344 },
+	{ 40,       48, 2, 0, 17600, 17600, 4460, 344 },
+	{ 48,       55, 2, 2,  3440,  3440, 4070, 344 },
+	{ 55, INT8_MAX, 2, 2,     0,     0, 4070, 344 },
 };
 #define CHARGE_BANDS            (sizeof(charge_bands) / sizeof(charge_bands[0]))
 
 /*
+ * Charging stopped by battery voltage as Xiaomi's MCA stops it: in a band whose float voltage is at most
+ * CHARGE_HOT_FV_MV, from that voltage less CHARGE_HOT_STOP_MV until below it less CHARGE_HOT_RESUME_MV
+ * (mca_buckchg_jeita_update()); and above the VBAT OVP threshold plus its hysteresis until the threshold
+ * less the recharge delta (mca_vbat_ovp_monitor.c with mca_vbat_ovp_mon). Xiaomi does not watch for
+ * OVP from 48 C; here the watch stays on.
+ */
+#define CHARGE_HOT_FV_MV        4200    /* ABNORMAL_BATT_FV_MAX */
+#define CHARGE_HOT_STOP_MV      20      /* mca_buckchg_jeita jeita_hot_termination_hyst */
+#define CHARGE_HOT_RESUME_MV    150     /* JEITA_HOT_RECHARGE_VBAT_HYS */
+#define CHARGE_VBAT_OVP_MV      4530    /* vbat_ovp_threshold_normal */
+#define CHARGE_VBAT_OVP_HYS_MV  15      /* vbat_ovp_threshold_hys */
+#define CHARGE_VBAT_OVP_BACK_MV 50      /* vbat_ovp_recharge_delta */
+
+/*
+ * The charger's type as the DSP answers MCA 0x2000c: enum xm_charger_type of Xiaomi's
+ * mca/protocol/protocol_class.h, which qcom_subpmic_update_usb_type_work() passes on as it comes.
+ */
+enum xm_charger_type {
+	XM_UNKNOWN, XM_SDP, XM_CDP, XM_DCP, XM_FLOAT, XM_HVDCP2, XM_HVDCP3, XM_HVDCP3_B, XM_HVDCP3P5, XM_TYPEC,
+	XM_PD, XM_PD_VERIFY, XM_PPS, XM_RESERVED_13, XM_ACA, XM_OCP, XM_TYPES
+};
+
+/*
+ * The input current limit (in_*) and charge current limit (chg_*) in mA by charger type at 5 V, as
+ * strategy_buckchg_select_charg_para() takes them from mca_strategy_buckchg_class of MiCode
+ * kernel_devicetree mca.dtsi for a CN phone. Quick charge types count as DCP at 5 V, types it does not
+ * name take its default (in_sdp, chg_sdp), and PD takes in_pd up to the first PDO's current.
+ */
+#define CHARGE_PD_NO_PDO_MA     500     /* DEFAULT_PD_CURRENT_MA: PD without a PDO current */
+
+struct charge_input {
+	uint16_t icl_ma, ichg_ma;
+};
+
+static const struct charge_input charge_inputs[XM_TYPES] = {
+	{ 100, 100 },           /* unknown: STATEGY_INPUT_DEFAULT_VALUE until the type is known */
+	{ 500, 500 },           /* SDP, a computer's port */
+	{ 900, 900 },           /* CDP */
+	{ 1500, 2000 },         /* DCP */
+	{ 1000, 1000 },         /* float */
+	{ 1500, 2000 }, { 1500, 2000 }, { 1500, 2000 }, { 1500, 2000 },        /* HVDCP2, 3, 3_B, 3P5 */
+	{ 1500, 2000 },         /* Type-C current */
+	{ 1600, 3000 }, { 1600, 3000 }, { 1600, 3000 },                        /* PD, PD_VERIFY, PPS */
+	{ 500, 500 },           /* 13: the default */
+	{ 500, 500 },           /* ACA: the default */
+	{ 1000, 1000 },         /* OCP */
+};
+
+/* What a decision keeps for the next one. */
+struct charge_latch {
+	int  band;              /* -1 before the first */
+	bool staged;            /* the band's current above CHARGE_STAGE_MV */
+	bool hot_stop, ovp;
+};
+
+/*
  * The band for a temperature in hundredths of a degree. PREVIOUS (-1 for none) is kept while the
  * temperature is within its hysteresis, but only on the way towards CHARGE_BAND_MIDDLE: a band with
- * tighter limits always takes over at its edge.
+ * tighter limits always takes over at its edge. Xiaomi's mca_buckchg_jeita_update() keeps it both ways,
+ * which would charge at 48..55 C's limits up to 57 C.
  */
 static unsigned
 charge_band_for(int32_t hundredths, int previous)
@@ -539,15 +611,49 @@ charge_band_for(int32_t hundredths, int previous)
 	return band;
 }
 
+/*
+ * The limits for a temperature in hundredths of a degree, the gauge's voltage, the charger's type
+ * (XM_UNKNOWN until the DSP says) and the first PDO's current (0 for none): the smaller of the band's
+ * and the type's charge current. The band's second current takes over above CHARGE_STAGE_MV and the
+ * first comes back below it less CHARGE_STAGE_HYST_MV; a new band starts by the voltage alone
+ * (mca_buckchg_jeita_get_curr() and mca_buckchg_jeita_update()).
+ */
 static void
-charge_limits_for(unsigned band, int32_t vbat_mv, struct charge_limits *limits)
+charge_limits_for(int32_t hundredths, int32_t vbat_mv, int32_t type, int32_t pdo_ma, struct charge_latch *latch,
+    struct charge_limits *limits)
 {
+	unsigned band = charge_band_for(hundredths, latch->band);
 	const struct charge_band *b = &charge_bands[band];
+	const struct charge_input *in = &charge_inputs[type >= 0 && type < XM_TYPES ? type : XM_RESERVED_13];
+	uint32_t ma, icl_ma = in->icl_ma;
 
-	limits->enable = b->ma != 0 && vbat_mv < CHARGE_VBAT_OVP_MV;
-	limits->ichg_ma = b->ma < CHARGE_ICHG_MA ? b->ma : CHARGE_ICHG_MA;
+	if ((int)band != latch->band) {
+		latch->staged = vbat_mv > CHARGE_STAGE_MV;
+	} else if (latch->staged ? vbat_mv < CHARGE_STAGE_MV - CHARGE_STAGE_HYST_MV : vbat_mv > CHARGE_STAGE_MV) {
+		latch->staged = !latch->staged;
+	}
+	latch->band = (int)band;
+	if (b->fv_mv > CHARGE_HOT_FV_MV || vbat_mv < b->fv_mv - CHARGE_HOT_RESUME_MV) {
+		latch->hot_stop = false;
+	} else if (vbat_mv >= b->fv_mv - CHARGE_HOT_STOP_MV) {
+		latch->hot_stop = true;
+	}
+	if (vbat_mv > CHARGE_VBAT_OVP_MV + CHARGE_VBAT_OVP_HYS_MV) {
+		latch->ovp = true;
+	} else if (vbat_mv <= CHARGE_VBAT_OVP_MV - CHARGE_VBAT_OVP_BACK_MV) {
+		latch->ovp = false;
+	}
+	if (type >= XM_PD && type <= XM_PPS) {
+		uint32_t pdo = pdo_ma > 0 ? (uint32_t)pdo_ma : CHARGE_PD_NO_PDO_MA;
+
+		icl_ma = pdo < icl_ma ? pdo : icl_ma;
+	}
+	ma = latch->staged ? b->staged_ma : b->ma;
+	limits->enable = ma != 0 && !latch->hot_stop && !latch->ovp;
+	limits->icl_ma = icl_ma;
+	limits->ichg_ma = ma < in->ichg_ma ? ma : in->ichg_ma;
 	limits->fv_mv = b->fv_mv;
-	limits->iterm_ma = b->iterm_ma;
+	limits->iterm_ma = b->iterm_ma + CHARGE_ITERM_COMP_MA;
 }
 
 /*
@@ -565,7 +671,7 @@ pmic_glink_write_limits(const struct charge_limits *limits, bool pause)
 	pmic_glink_mca_send(BATTMGR_OP_CHG_CTRL, MCA_PROP_VTERM, limits->fv_mv);
 	pmic_glink_mca_send(BATTMGR_OP_CHG_CTRL, MCA_PROP_ITERM, limits->iterm_ma);
 	pmic_glink_mca_send_buf(BATTMGR_OP_CHG_CTRL, MCA_PROP_INPUT_SUSPEND, &zero_u8, 1);
-	pmic_glink_mca_send(BATTMGR_OP_CHG_CTRL, MCA_PROP_INPUT_CURR, CHARGE_ICL_MA);
+	pmic_glink_mca_send(BATTMGR_OP_CHG_CTRL, MCA_PROP_INPUT_CURR, limits->icl_ma);
 	if (limits->enable) {
 		pmic_glink_mca_send(BATTMGR_OP_CHG_CTRL, MCA_PROP_ICHG, limits->ichg_ma);
 	}
@@ -593,7 +699,8 @@ pmic_glink_poll_and_control(const struct charge_limits *limits)
 
 		voltage = !pmic_glink_state.applied_set || limits->fv_mv != was->fv_mv ||
 		    limits->iterm_ma != was->iterm_ma;
-		changed = voltage || limits->enable != was->enable || limits->ichg_ma != was->ichg_ma;
+		changed = voltage || limits->enable != was->enable || limits->icl_ma != was->icl_ma ||
+		    limits->ichg_ma != was->ichg_ma;
 		pmic_glink_state.applied = *limits;
 		pmic_glink_state.applied_set = true;
 	}
@@ -603,7 +710,7 @@ pmic_glink_poll_and_control(const struct charge_limits *limits)
 		pmic_glink_write_limits(limits, voltage);
 		if (changed) {
 			printf("battery: MCA charging %s: FV %u mV, ITERM %u mA, ICHG %u mA, ICL %u mA\n",
-			    limits->enable ? "on" : "stopped", limits->fv_mv, limits->iterm_ma, limits->ichg_ma, CHARGE_ICL_MA);
+			    limits->enable ? "on" : "stopped", limits->fv_mv, limits->iterm_ma, limits->ichg_ma, limits->icl_ma);
 		}
 	}
 	/*
@@ -815,11 +922,18 @@ sample(void)
 	/* BQ Temperature() is in 0.1 K; the published value is in 0.01 degrees C. */
 	state.temperature_hundredths = values[3] * 10 - 27315;
 	state.present = 1;
-	static int band = -1;
+	static struct charge_latch latch = { .band = -1 };
 	struct charge_limits limits;
-	band = (int)charge_band_for(state.temperature_hundredths, band);
-	charge_limits_for((unsigned)band, (int32_t)values[1], &limits);
-	/* also asks the DSP for VBUS and the charger's state, whose answers come in while the requests are sent */
+	int32_t type = XM_UNKNOWN, pdo_ma = 0;
+	/* the type and PDO answered to the previous sample's requests */
+	if (!mca_recent(MCA_USB_REAL_TYPE, &type)) {
+		type = XM_UNKNOWN;
+	}
+	if (!mca_recent(MCA_PDOS, &pdo_ma)) {
+		pdo_ma = 0;
+	}
+	charge_limits_for(state.temperature_hundredths, (int32_t)values[1], type, pdo_ma, &latch, &limits);
+	/* also asks the DSP for VBUS, the charger's state and type, whose answers come in while the requests are sent */
 	pmic_glink_poll_and_control(&limits);
 	uint32_t dctl = 0, dsts = 0;
 	if (dwc3_dev != 0) {

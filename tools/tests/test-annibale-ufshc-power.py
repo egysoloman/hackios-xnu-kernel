@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Host tests for the APPS DRV2 request aggregation (annibale_rpmh.c) and the UFS host's own RPMh votes
+(annibale_ufshc_power.inc)."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+ANNIBALE = ROOT / "xnu/files/bsd/dev/annibale"
+
+rpmh_src = (ANNIBALE / "annibale_rpmh.c").read_text()
+rpmh_h = (ROOT / "xnu/files/bsd/sys/annibale_rpmh.h").read_text()
+ufshc_c = (ANNIBALE / "annibale_ufshc.c").read_text()
+rw_inc = (ANNIBALE / "annibale_ufshc_rw.inc").read_text()
+intr_inc = (ANNIBALE / "annibale_ufshc_intr.inc").read_text()
+power_inc = (ANNIBALE / "annibale_ufshc_power.inc").read_text()
+
+
+def between(text, start, end):
+    return text[text.index(start):text.index(end)]
+
+
+# Wiring: the votes go in at the probe, the bandwidth with the first request and out from the watchdog.
+assert ufshc_c.index('#include "annibale_ufshc_power.inc"') < ufshc_c.index('#include "annibale_ufshc_rw.inc"')
+probe_tail = between(ufshc_c, "\thc_usable = true;\n", 'hc_say("ufs: native: usable:')
+assert "ufshc_power_resident();" in probe_tail
+take = between(rw_inc, "static struct hc_slot *\nhc_take(bool wait)", "static void\nhc_give(")
+assert take.index("uint64_t t0 = ufshc_power_busy();") < take.index("lck_mtx_lock(&hc_lock);")
+watchdog = intr_inc[intr_inc.index("static void\nhc_watchdog("):]
+assert watchdog.index("if (hc_dead || hc_closed) {") < watchdog.index("ufshc_power_idle();")
+assert len(rw_inc.splitlines()) <= 1200
+
+aggregate = rpmh_src[rpmh_src.index("/*\n * One APPS DRV2 request per resource"):]
+defines = "\n".join(l for l in rpmh_h.splitlines() if l.startswith("#define ANNIBALE_R"))
+
+harness = rf'''
+#include <assert.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uintptr_t vm_offset_t;
+typedef size_t vm_size_t;
+{defines}
+#define LCK_MTX_DECLARE(n, g) int n
+#define os_atomic_load(p, m) (*(p))
+#define os_atomic_store(p, v, m) (*(p) = (v))
+static int locks_held;
+static void lck_mtx_lock(int *l) {{ assert(*l == 0); *l = 1; locks_held++; }}
+static void lck_mtx_unlock(int *l) {{ assert(*l == 1); *l = 0; locks_held--; }}
+
+/* CMD_DB: two ARCs with the SM8750 level table, BCMs with unit 1000 and width 1 except MC0 (width 4). */
+static const uint8_t arc_levels[] = {{ 0, 0, 16, 0, 64, 0, 128, 0, 192, 0, 0, 1, 64, 1, 128, 1 }};
+static const uint8_t bcm_aux[] = {{ 0xe8, 0x03, 0, 0, 1, 0, 0, 0 }};
+static const uint8_t mc0_aux[] = {{ 0xe8, 0x03, 0, 0, 4, 0, 0, 0 }};
+static const char *const names[] = {{ "cx.lvl", "mx.lvl", "SN2", "SN0", "SH0", "MC0", "SH1", "CN0", "CE0" }};
+static uint32_t annibale_cmd_db_lookup(const char *name, const uint8_t **data, uint32_t *len) {{
+    for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {{
+        if (strcmp(names[i], name) == 0) {{
+            const uint8_t *d = i < 2 ? arc_levels : strcmp(name, "MC0") == 0 ? mc0_aux : bcm_aux;
+            if (data) *data = d;
+            if (len) *len = i < 2 ? sizeof(arc_levels) : sizeof(bcm_aux);
+            return 0x30000u + i * 0x10u;
+        }}
+    }}
+    return 0;
+}}
+static unsigned sends;
+static uint32_t last_val[16];
+static bool annibale_rpmh_tcs_send(const uint32_t *a, const uint32_t *v, unsigned n) {{
+    assert(n == 1 && locks_held >= 1);
+    last_val[(*a - 0x30000u) / 0x10u] = *v;
+    sends++;
+    return true;
+}}
+#define CX  0
+#define MX  1
+#define SN0 3
+#define SH0 4
+#define MC0 5
+#define CN0 7
+#define CE0 8
+#define BCM(x, y) (0x60000000u | ((uint32_t)(x) << 14) | (uint32_t)(y))
+
+{aggregate}
+
+/* ---- the UFS host's votes ---- */
+static char said[512];
+static void hc_say(const char *fmt, ...) {{ va_list ap; va_start(ap, fmt); vsnprintf(said, sizeof(said), fmt, ap); va_end(ap); }}
+static uint32_t gcc_page[0x4000 / 4];
+static unsigned maps, unmaps;
+static vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t sz) {{
+    assert(pa == 0x174000u && sz == 0x4000u); maps++; return (vm_offset_t)gcc_page;
+}}
+static uint32_t hc_in_flight;
+static uint64_t now_us;
+static uint64_t mach_absolute_time(void) {{ return now_us; }}
+static uint64_t hc_us_since(uint64_t start) {{ return now_us - start; }}
+#define extern static
+{power_inc}
+#undef extern
+__attribute__((unused)) static void ml_io_unmap(vm_offset_t a, vm_size_t s) {{ assert(a == (vm_offset_t)gcc_page && s == 0x4000u); unmaps++; }}
+
+static void rcg(uint32_t off, bool on, uint32_t src, uint32_t div2) {{
+    gcc_page[(off - 0x74000u) / 4] = on ? 0u : 0x80000000u;
+    gcc_page[(off - 0x74000u + 4) / 4] = (src << 8) | div2;
+}}
+
+int main(void) {{
+    /* 1. ARC: the highest level any client asks; a client's 0 withdraws only its own. */
+    assert(annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_UFS, "cx.lvl", ANNIBALE_RPMPD_LEVEL_NOM) && last_val[CX] == 5);
+    assert(annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_MODEM, "cx.lvl", ANNIBALE_RPMPD_LEVEL_TURBO) && last_val[CX] == 7);
+    assert(annibale_rpmh_arc_vote("cx.lvl", 0) && last_val[CX] == 7);
+    assert(annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_MODEM, "cx.lvl", 0) && last_val[CX] == 5);
+    assert(annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_UFS, "cx.lvl", 0) && last_val[CX] == 0);
+    assert(!annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENTS, "cx.lvl", 64) && !annibale_rpmh_arc_vote("nope", 64));
+
+    /* 2. BCM: averages add, the peak is the highest; a keepalive BCM stays at 1/1, another one is retired. */
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_MODEM, "MC0", 42, 42, true) && last_val[MC0] == BCM(42, 42));
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_UFS, "MC0", 0, 100, true) && last_val[MC0] == BCM(42, 100));
+    assert(annibale_rpmh_bcm_vote("MC0", 0, (7u << 14) | 9u) && last_val[MC0] == BCM(49, 100));
+    assert(annibale_rpmh_bcm_vote("MC0", 0, 0) && last_val[MC0] == BCM(42, 100));
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_MODEM, "MC0", 0, 0, true) && last_val[MC0] == BCM(0, 100));
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_UFS, "MC0", 0, 0, true) && last_val[MC0] == BCM(1, 1));
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_MODEM, "CE0", 5, 5, false) && last_val[CE0] == BCM(5, 5));
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_MODEM, "CE0", 0, 0, false) && last_val[CE0] == 0x40000000u);
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_MODEM, "CE0", 0x9000, 0x9000, false) && last_val[CE0] == BCM(0x3fff, 0x3fff));
+    /* legacy bandwidth: ceil(bytes per second / unit) on both votes */
+    assert(annibale_rpmh_bcm_vote("CE0", 1600000001ULL, 0) && last_val[CE0] == BCM(0x3fff, 0x3fff));
+    assert(annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_MODEM, "CE0", 0, 0, false) && annibale_rpmh_bcm_vote("CE0", 5000ULL, 0));
+    assert(last_val[CE0] == BCM(5, 5));
+
+    /* 3. bcm_aggregate() for one node: kbps * width / buswidth * 1000 / unit, bcm_div() rounding up below 1. */
+    assert(annibale_rpmh_bcm_kbps("MC0", 7643136u, 4) == 0x3fff);
+    assert(annibale_rpmh_bcm_kbps("SH0", 1600u, 16) == 100u && annibale_rpmh_bcm_kbps("SH0", 1u, 16) == 1u);
+    assert(annibale_rpmh_bcm_kbps("SH0", 1600u, 0) == 1600u && annibale_rpmh_bcm_kbps("SH0", 0, 16) == 0);
+
+    /* 4. CX and MX at the corner of the fastest UFS PHY clock (gcc-sun.c rate_max, vdd-level.h). */
+    rcg(UFS_RCG_AXI, true, 5, 3); rcg(UFS_RCG_UNIPRO, true, 5, 3); rcg(UFS_RCG_ICE, true, 6, 5);
+    ufshc_power_resident();
+    assert(maps == 1 && unmaps == 0 && last_val[CX] == 5 && last_val[MX] == 5);
+    assert(strstr(said, "cx.lvl=1 mx.lvl=1 at level 256 (axi 403, unipro 403, ice 100 MHz") != NULL);
+    rcg(UFS_RCG_AXI, true, 6, 5); rcg(UFS_RCG_UNIPRO, true, 5, 7); rcg(UFS_RCG_ICE, false, 5, 3);
+    ufshc_power_resident();
+    assert(last_val[CX] == 3 && last_val[MX] == 3 && strstr(said, "at level 128 (axi 100, unipro 201, ice 0 MHz") != NULL);
+    rcg(UFS_RCG_AXI, true, 6, 23); rcg(UFS_RCG_UNIPRO, false, 0, 0);
+    ufshc_power_resident();
+    assert(last_val[CX] == 2 && strstr(said, "at level 64 (axi 25, unipro 0, ice 0 MHz") != NULL);
+    rcg(UFS_RCG_AXI, true, 1, 1);
+    ufshc_power_resident();
+    assert(last_val[CX] == 5 && strstr(said, "at level 256 (axi -1,") != NULL);
+    rcg(UFS_RCG_AXI, false, 0, 0);
+    unsigned before = sends;
+    ufshc_power_resident();
+    assert(sends == before && strstr(said, "cx.lvl=0 mx.lvl=0 at level 0") != NULL);
+
+    /* 5. Bandwidth: MODE_MAX peak (no average) while requests come, the keepalive floor after the gating delay. */
+    now_us = 1000;
+    before = sends;
+    assert(ufshc_power_busy() == 1000 && sends == before + 6);
+    assert(last_val[SH0] == BCM(0, 0x3fff) && last_val[MC0] == BCM(0, 0x3fff) && last_val[SN0] == BCM(0, 0x3fff));
+    assert(last_val[CN0] == BCM(0, 1) && last_val[6] == BCM(0, 1) && strstr(said, "bandwidth asked") != NULL);
+    now_us = 1010;
+    assert(ufshc_power_busy() == 1010 && sends == before + 6);
+    hc_in_flight = 1; now_us = 200000;
+    ufshc_power_idle();
+    assert(sends == before + 6);
+    hc_in_flight = 0; now_us = 1010 + 49999;
+    ufshc_power_idle();
+    assert(sends == before + 6);
+    now_us = 1010 + 50000;
+    ufshc_power_idle();
+    assert(sends == before + 12 && last_val[SH0] == BCM(1, 1) && last_val[MC0] == BCM(1, 1) && last_val[CN0] == BCM(1, 1));
+    assert(last_val[2] == 0x40000000u && last_val[6] == 0x40000000u && strstr(said, "given back after 50 ms") != NULL);
+    ufshc_power_idle();
+    assert(sends == before + 12);
+    assert(ufshc_power_busy() == 51010 && sends == before + 18);
+
+    printf("ok  test-annibale-ufshc-power (DRV2 aggregation, keepalive, bcm_aggregate, UFS corner, bandwidth idle)\n");
+    return 0;
+}}
+'''
+
+with tempfile.TemporaryDirectory() as tmp:
+    src = Path(tmp) / "test.c"
+    exe = Path(tmp) / "test"
+    src.write_text(harness)
+    subprocess.run([
+        "cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+        "-fsanitize=address,undefined", "-fno-sanitize-recover=all", str(src), "-o", str(exe),
+    ], check=True)
+    subprocess.run([str(exe)], check=True)

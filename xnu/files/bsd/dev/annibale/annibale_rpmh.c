@@ -232,57 +232,164 @@ annibale_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mod
 	return annibale_rpmh_tcs_send(addrs, vals, n);
 }
 
+/*
+ * One APPS DRV2 request per resource, aggregated over its clients the way Linux aggregates above RPMh: rpmhpd takes
+ * the highest level asked; icc-rpmh bcm_aggregate() the sum of the averages (VOTE_X) and the highest peak (VOTE_Y),
+ * and keeps a keepalive BCM at 1/1 in the active set when nothing is asked. The callers of annibale_rpmh_arc_vote()
+ * and annibale_rpmh_bcm_vote() share the LEGACY client.
+ */
+#define RPMH_REQUESTS           32u
+#define BCM_VOTE_MASK           0x3fffu
+#define BCM_CMD_COMMIT          (1u << 30)
+#define BCM_CMD_VALID           (1u << 29)
+#define BCM_VOTE_X_SHIFT        14u
+
+static struct rpmh_request {
+	uint32_t addr;                          /* 0: free */
+	bool     keepalive;
+	uint32_t level[ANNIBALE_RPMH_CLIENTS];  /* ARC */
+	uint32_t x[ANNIBALE_RPMH_CLIENTS], y[ANNIBALE_RPMH_CLIENTS];    /* BCM */
+} rpmh_requests[RPMH_REQUESTS];
+static LCK_MTX_DECLARE(annibale_rpmh_request_lock, &annibale_rpmh_lck_grp);
+
+static struct rpmh_request *
+rpmh_request_of(uint32_t addr)
+{
+	struct rpmh_request *spare = NULL;
+
+	for (unsigned i = 0; i < RPMH_REQUESTS; i++) {
+		if (rpmh_requests[i].addr == addr) {
+			return &rpmh_requests[i];
+		}
+		if (rpmh_requests[i].addr == 0 && spare == NULL) {
+			spare = &rpmh_requests[i];
+		}
+	}
+	if (spare != NULL) {
+		spare->addr = addr;
+	}
+	return spare;
+}
+
 bool
-annibale_rpmh_arc_vote(const char *name, uint32_t min_level)
+annibale_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level)
 {
 	const uint8_t *data = NULL;
-	uint32_t len = 0, addr, selector = 0;
-	bool matched = false;
+	uint32_t len = 0, addr, level = 0, selector = 0;
+	struct rpmh_request *r;
+	bool matched = false, ok = false;
 
+	if (client >= ANNIBALE_RPMH_CLIENTS) {
+		return false;
+	}
 	addr = annibale_cmd_db_lookup(name, &data, &len);
 	if (addr == 0 || data == NULL || len < 2u) {
 		return false;
 	}
-	if (min_level == 0) {
-		selector = 0;
-		matched = true;
-	} else {
-		for (unsigned i = 0; i < len / 2u && i < 16u; i++) {
+	lck_mtx_lock(&annibale_rpmh_request_lock);
+	r = rpmh_request_of(addr);
+	if (r != NULL) {
+		r->level[client] = min_level;
+		for (unsigned c = 0; c < ANNIBALE_RPMH_CLIENTS; c++) {
+			level = r->level[c] > level ? r->level[c] : level;
+		}
+		if (level == 0) {
+			matched = true;
+		}
+		for (unsigned i = 0; level != 0 && i < len / 2u && i < 16u; i++) {
 			uint32_t lv = (uint32_t)(data[2u * i] | ((uint32_t)data[2u * i + 1u] << 8));
-			if (lv >= min_level) {
+			if (lv >= level) {
 				selector = i;
 				matched = true;
 				break;
 			}
 		}
+		ok = matched && annibale_rpmh_tcs_send(&addr, &selector, 1u);
 	}
-	if (!matched) {
+	lck_mtx_unlock(&annibale_rpmh_request_lock);
+	return ok;
+}
+
+bool
+annibale_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, uint32_t vote_y, bool keepalive)
+{
+	uint32_t addr, x = 0, y = 0, cmd;
+	struct rpmh_request *r;
+	bool ok = false;
+
+	if (client >= ANNIBALE_RPMH_CLIENTS) {
 		return false;
 	}
-	return annibale_rpmh_tcs_send(&addr, &selector, 1u);
+	addr = annibale_cmd_db_lookup(name, NULL, NULL);
+	if (addr == 0) {
+		return false;
+	}
+	lck_mtx_lock(&annibale_rpmh_request_lock);
+	r = rpmh_request_of(addr);
+	if (r != NULL) {
+		r->x[client] = vote_x > BCM_VOTE_MASK ? BCM_VOTE_MASK : vote_x;
+		r->y[client] = vote_y > BCM_VOTE_MASK ? BCM_VOTE_MASK : vote_y;
+		r->keepalive = r->keepalive || keepalive;
+		for (unsigned c = 0; c < ANNIBALE_RPMH_CLIENTS; c++) {
+			x += r->x[c];
+			y = r->y[c] > y ? r->y[c] : y;
+		}
+		x = x > BCM_VOTE_MASK ? BCM_VOTE_MASK : x;
+		if (x == 0 && y == 0 && r->keepalive) {
+			x = y = 1u;
+		}
+		/* A request of nothing carries COMMIT without VALID, so that RPMh retires this DRV's vote. */
+		cmd = BCM_CMD_COMMIT | ((x | y) != 0 ? BCM_CMD_VALID : 0u) | (x << BCM_VOTE_X_SHIFT) | y;
+		ok = annibale_rpmh_tcs_send(&addr, &cmd, 1u);
+	}
+	lck_mtx_unlock(&annibale_rpmh_request_lock);
+	return ok;
+}
+
+uint32_t
+annibale_rpmh_bcm_kbps(const char *name, uint64_t kbps, uint32_t divisor)
+{
+	const uint8_t *data = NULL;
+	uint32_t len = 0, unit, width;
+	uint64_t v;
+
+	if (kbps == 0 || annibale_cmd_db_lookup(name, &data, &len) == 0 || data == NULL || len < 8u) {
+		return 0;
+	}
+	unit = (uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+	width = (uint32_t)data[4] | ((uint32_t)data[5] << 8);
+	if (unit == 0) {
+		return 0;
+	}
+	/* bcm_div(): a non-zero quotient below 1 counts as 1. */
+	v = divisor != 0 ? kbps * width : kbps;
+	v = divisor == 0 ? v : v < divisor ? 1u : v / divisor;
+	v *= 1000u;
+	v = v < unit ? 1u : v / unit;
+	return v > BCM_VOTE_MASK ? BCM_VOTE_MASK : (uint32_t)v;
+}
+
+bool
+annibale_rpmh_arc_vote(const char *name, uint32_t min_level)
+{
+	return annibale_rpmh_arc_request(ANNIBALE_RPMH_CLIENT_LEGACY, name, min_level);
 }
 
 bool
 annibale_rpmh_bcm_vote(const char *name, uint64_t bw_bytes_per_sec, uint32_t raw_vote)
 {
 	const uint8_t *data = NULL;
-	uint32_t len = 0, addr, unit, cmd;
+	uint32_t len = 0, unit, vote;
 
-	addr = annibale_cmd_db_lookup(name, &data, &len);
-	if (addr == 0) {
-		return false;
-	}
 	if (raw_vote != 0) {
-		/* VOTE_X occupies [27:14] and VOTE_Y occupies [13:0]; mask 0x0fffffffu preserves bits [15:14]. */
-		cmd = 0x60000000u | (raw_vote & 0x0fffffffu);
-		return annibale_rpmh_tcs_send(&addr, &cmd, 1u);
+		/* VOTE_X occupies [27:14] and VOTE_Y occupies [13:0]. */
+		return annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_LEGACY, name,
+		    (raw_vote >> BCM_VOTE_X_SHIFT) & BCM_VOTE_MASK, raw_vote & BCM_VOTE_MASK, false);
 	}
 	if (bw_bytes_per_sec == 0) {
-		/* Unvote carries COMMIT without VALID so RPMh retires this DRV's BCM request. */
-		cmd = 0x40000000u;
-		return annibale_rpmh_tcs_send(&addr, &cmd, 1u);
+		return annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_LEGACY, name, 0, 0, false);
 	}
-	if (data == NULL || len < 8u) {
+	if (annibale_cmd_db_lookup(name, &data, &len) == 0 || data == NULL || len < 8u) {
 		return false;
 	}
 	unit = (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
@@ -291,7 +398,6 @@ annibale_rpmh_bcm_vote(const char *name, uint64_t bw_bytes_per_sec, uint32_t raw
 		return false;
 	}
 	uint64_t vote64 = (bw_bytes_per_sec + (uint64_t)unit - 1ULL) / (uint64_t)unit;
-	uint32_t vote = vote64 < 1ULL ? 1u : (vote64 > 0x3fffULL ? 0x3fffu : (uint32_t)vote64);
-	cmd = 0x60000000u | (vote << 14) | vote;
-	return annibale_rpmh_tcs_send(&addr, &cmd, 1u);
+	vote = vote64 < 1ULL ? 1u : (vote64 > BCM_VOTE_MASK ? BCM_VOTE_MASK : (uint32_t)vote64);
+	return annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_LEGACY, name, vote, vote, false);
 }

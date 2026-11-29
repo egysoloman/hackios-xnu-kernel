@@ -7,10 +7,7 @@
  * (sm8750_mpss_resource: proxy power domains cx and mss, decrypt_shutdown, smem_host_id 1). Recovery is on, as
  * remoteproc's default, and bounded per boot.
  *
- * The votes given back are the ones only this driver puts in the APPS DRV2 request: mss.lvl and the CE0 crypto path.
- * cx.lvl and mx.lvl are kept: annibale_rpmh.c writes one DRV2 request per resource without per-client aggregation,
- * and on Linux other consumers that vote nothing here hold CX up (sm8750.dtsi ufs_mem_hc required-opps nom). CN0, SH0
- * and MC0 are keepalive BCMs (drivers/interconnect/qcom/sm8750.c) whose DRV2 request the display shares.
+ * The proxy votes are those of annibale_modem_proxy.inc.
  *
  * Included by bsd/dev/annibale/annibale_modem.c; runs on the modem worker thread.
  */
@@ -26,19 +23,6 @@
 #define MPSS_QRTR_CONTROL_SIZE          20u     /* struct qrtr_ctrl_pkt: command and four words */
 
 static uint32_t mpss_crash_count, mpss_restart_count;
-
-/* qcom_pas_handover(): once MPSS has raised handover it holds its own votes. True when none of ours is left. */
-static bool
-mpss_drop_proxy_votes(void)
-{
-	if (mpss_proxy_mss && annibale_rpmh_arc_vote("mss.lvl", ANNIBALE_RPMPD_LEVEL_OFF)) {
-		mpss_proxy_mss = false;
-	}
-	if (mpss_proxy_ce0 && annibale_rpmh_bcm_vote("CE0", 0, 0)) {
-		mpss_proxy_ce0 = false;
-	}
-	return !mpss_proxy_mss && !mpss_proxy_ce0;
-}
 
 /* qrtr_endpoint_unregister() (net/qrtr/af_qrtr.c): when a node's link goes, the router's own control port hears a BYE
  * from that node, and every lookup is told that the node's services are gone. */
@@ -169,14 +153,16 @@ modem_ssr_tick(void)
 {
 	uint32_t val = 0;
 
-	if (mpss_running && (mpss_proxy_mss || mpss_proxy_ce0) && smp2p_mpss_read_slave(&val, NULL) &&
+	if (mpss_running && mpss_proxy_held != 0 && smp2p_mpss_read_slave(&val, NULL) &&
 	    (val & (SMP2P_MPSS_HANDOVER | SMP2P_MPSS_FATAL)) == SMP2P_MPSS_HANDOVER) {
-		bool mss = mpss_proxy_mss, ce0 = mpss_proxy_ce0;
+		uint32_t held = mpss_proxy_held;
 
 		(void)mpss_drop_proxy_votes();
-		if (mss != mpss_proxy_mss || ce0 != mpss_proxy_ce0) {
-			printf("annibale-modem: MPSS handover, proxy votes dropped: mss.lvl=%d CE0=%d\n",
-			    mss && !mpss_proxy_mss ? 1 : 0, ce0 && !mpss_proxy_ce0 ? 1 : 0);
+		if (held != mpss_proxy_held) {
+			printf("annibale-modem: MPSS handover, proxy votes dropped: cx.lvl=%d mss.lvl=%d CE0=%d SH0=%d MC0=%d\n",
+			    (held & ~mpss_proxy_held) & 1u, ((held & ~mpss_proxy_held) >> 1) & 1u,
+			    ((held & ~mpss_proxy_held) >> 2) & 1u, ((held & ~mpss_proxy_held) >> 3) & 1u,
+			    ((held & ~mpss_proxy_held) >> 4) & 1u);
 		}
 	}
 	if (mpss_crashed) {

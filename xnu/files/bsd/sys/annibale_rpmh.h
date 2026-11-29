@@ -35,6 +35,21 @@ bool annibale_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_
 bool annibale_rpmh_arc_vote(const char *name, uint32_t min_level);
 bool annibale_rpmh_bcm_vote(const char *name, uint64_t bw_bytes_per_sec, uint32_t raw_vote);
 
+/*
+ * Requests of one client; the APPS DRV2 request is their aggregate (annibale_rpmh.c). The two calls above are the
+ * LEGACY client's. A level or vote of 0 withdraws the client's request.
+ */
+#define ANNIBALE_RPMH_CLIENT_LEGACY     0u
+#define ANNIBALE_RPMH_CLIENT_MODEM      1u
+#define ANNIBALE_RPMH_CLIENT_UFS        2u
+#define ANNIBALE_RPMH_CLIENTS           3u
+bool annibale_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level);
+bool annibale_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, uint32_t vote_y, bool keepalive);
+/* icc-rpmh bcm_aggregate() for one node of BCM `name`: kbps * width / divisor * 1000 / unit, with the BCM's width and
+ * unit from CMD_DB. The divisor is the node's buswidth for a peak (times its channels for an average); 0 leaves the
+ * width out. */
+uint32_t annibale_rpmh_bcm_kbps(const char *name, uint64_t kbps, uint32_t divisor);
+
 #endif /* KERNEL */
 
 #endif /* _SYS_ANNIBALE_RPMH_H_ */

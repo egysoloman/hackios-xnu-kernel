@@ -798,19 +798,11 @@ modem_bringup_sequence(void)
 		return;
 	}
 
-	bool cx_ok = annibale_rpmh_arc_vote("cx.lvl", ANNIBALE_RPMPD_LEVEL_TURBO);
-	bool mss_ok = annibale_rpmh_arc_vote("mss.lvl", ANNIBALE_RPMPD_LEVEL_NOM_L1);
-	bool mx_ok = annibale_rpmh_arc_vote("mx.lvl", ANNIBALE_RPMPD_LEVEL_TURBO);
 	bool aoss_ok = annibale_aoss_send_msg("{class: image, res: load_state, name: modem, val: on}");
-	bool ce0_ok = annibale_rpmh_bcm_vote("CE0", 1600ULL * 1000000ULL, 0);
-	bool cn0_ok = annibale_rpmh_bcm_vote("CN0", 300ULL * 1000000ULL, 0);
-	bool sh0_ok = annibale_rpmh_bcm_vote("SH0", 1600ULL * 1000000ULL, 0);
-	bool mc0_ok = annibale_rpmh_bcm_vote("MC0", 1600ULL * 1000000ULL, 0);
-	printf("annibale-modem: rails cx=%d mss=%d mx=%d aoss=%d ce0=%d cn0=%d sh0=%d mc0=%d\n",
-	    cx_ok ? 1 : 0, mss_ok ? 1 : 0, mx_ok ? 1 : 0, aoss_ok ? 1 : 0,
-	    ce0_ok ? 1 : 0, cn0_ok ? 1 : 0, sh0_ok ? 1 : 0, mc0_ok ? 1 : 0);
-	mpss_proxy_mss = mss_ok;
-	mpss_proxy_ce0 = ce0_ok;
+	uint32_t proxies = mpss_take_proxy_votes();
+	printf("annibale-modem: rails cx=%d mss=%d ce0=%d sh0=%d mc0=%d aoss=%d\n",
+	    (proxies >> 0) & 1u, (proxies >> 1) & 1u, (proxies >> 2) & 1u, (proxies >> 3) & 1u, (proxies >> 4) & 1u,
+	    aoss_ok ? 1 : 0);
 
 	uint64_t sup1 = 0, sup_dtb = 0, sup_fw = 0;
 	int64_t rc_sup1 = annibale_tz_pas_is_supported(1u, &sup1);

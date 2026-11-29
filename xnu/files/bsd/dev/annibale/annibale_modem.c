@@ -253,9 +253,8 @@ static uint32_t modem_boot_arg;
  * the kernel's own UIM, DMS, NAS, WDS and WMS clients then only look their servers up, and DMS only reads the
  * operating mode (annibale_modem_poll.inc). */
 static uint32_t modem_bb_arg;
-/* annibale_modem_ssr.inc: the MSS rail and crypto path votes held from the start until MPSS hands over, and DSM 1 & 2
- * given to the MSA (once per boot). */
-static bool mpss_proxy_mss, mpss_proxy_ce0, mpss_dsm_assigned;
+/* DSM 1 & 2 given to the MSA (once per boot, annibale_modem_boot.inc). */
+static bool mpss_dsm_assigned;
 static volatile uint32_t *smem_base;
 static uint64_t smem_phys_active = SM8750_SMEM_PHYS;
 static vm_offset_t ipcc_base;
@@ -373,6 +372,7 @@ modem_sync_sysctls(void)
 	    loc_reg_ok, loc_min_retried);
 }
 
+#include "annibale_modem_proxy.inc"
 #include "annibale_modem_boot.inc"
 #include "annibale_modem_svc.inc"
 extern void annibale_tftp_start(uint32_t instance);
