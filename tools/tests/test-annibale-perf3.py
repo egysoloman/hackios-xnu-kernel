@@ -182,6 +182,7 @@ c_harness = rf'''
 #define __unused __attribute__((unused))
 #endif
 #define os_atomic_load(p, m) __atomic_load_n((p), __ATOMIC_RELAXED)
+#define os_atomic_store(p, v, m) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #define os_atomic_inc(p, m) __atomic_add_fetch((p), 1, __ATOMIC_RELAXED)
 #define os_atomic_xchg(p, v, m) __atomic_exchange_n((p), (v), __ATOMIC_RELAXED)
 #define os_atomic_cmpxchg(p, o, n, m) ({{ __typeof__(*(p)) _o = (o); __atomic_compare_exchange_n((p), &_o, (n), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED); }})
@@ -224,6 +225,7 @@ int main(void) {{
     wi_max_boost_abs = 25000000ULL;
     wi_overrun_abs = 32000000ULL;
     wi_wake_gap_abs = 8000000ULL;
+    wi_run_gap_abs = 50000000ULL;
     governing = true;
     for (int d = 0; d < 2; d++) {{
         perf_domain[d].ours = true;
@@ -240,7 +242,12 @@ int main(void) {{
     }}
 
     mock_now = 100000000ULL;
-    // Huge deadline gets clamped to now + 25 ms; triggers wakeup.
+    // A lone first frame is not a run: no boost, no wakeup.
+    annibale_perfctl_work_interval(6u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, mock_now, 0, mock_now + 500000000ULL);
+    assert(wi_boost_until == 0);
+    assert(wakeups == 0);
+    // The next frame within wi_run_gap_abs makes a run: a huge deadline gets clamped to now + 25 ms; triggers wakeup.
+    mock_now += 16000000ULL;
     annibale_perfctl_work_interval(6u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, mock_now, 0, mock_now + 500000000ULL);
     assert(wi_boost_until == mock_now + wi_max_boost_abs);
     assert(wakeups == 1);
@@ -269,7 +276,7 @@ int main(void) {{
     assert(annibale_perfctl_cbs.version == SCHED_PERFCONTROL_CALLBACKS_VERSION_7);
     assert(annibale_perfctl_cbs.work_interval_notify != NULL && annibale_perfctl_cbs.state_update != NULL);
 
-    printf("ok  test-annibale-perf3 perfcontrol + cpufreq governor\\n");
+    printf("ok  test-annibale-perf3 perfcontrol + cpufreq governor\n");
     return 0;
 }}
 '''

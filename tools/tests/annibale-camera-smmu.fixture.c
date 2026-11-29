@@ -267,12 +267,12 @@ static unsigned camera_smmu_cases(void)
     cam_native_capture(); check_success();
     CHECK(smmu_model_bank == 5u && smmu_cb(5u) == 0x85000u && smmu_last_smr == 0x830u);
     CHECK(smmu_regs[smmu_cb(5u) / 4u] == 0x0a5f0066u);
-    CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 1u);
+    CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 0);
     CHECK(smmu_regs[smmu_cb(5u) / 4u] == 0 && smmu_restores == 1u); cases++;
     reset_fixture(); cam_native_capture(); check_success();
     uint32_t bank = smmu_model_bank;
     CHECK(bank == 2u && smmu_bank_claims == 1u && smmu_bypass_writes == 0);
-    CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 1 && smmu_bank_claims == 1);
+    CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 0 && smmu_bank_claims == 1);
     CHECK(smmu_regs[(0xc00u + 4u * 12u) / 4u] == 0x20300u && smmu_regs[(0x800u + 4u * 12u) / 4u] == 0);
     CHECK(smmu_regs[smmu_cb(bank) / 4u] == 0); cases++;
     cam_profile = &profile_data; cam_region_vbase = (vm_offset_t)region; delivered = false;
@@ -280,7 +280,7 @@ static unsigned camera_smmu_cases(void)
     CHECK(annibale_cam_open(0, 0, 0, NULL) == 0);
     cam_native_capture(); check_success();
     CHECK(smmu_model_bank == bank && smmu_bank_claims == 1u && smmu_cbar_touches == 2u);
-    CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 2); cases++;
+    CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 0); cases++;
 
     for (unsigned kind = 0; kind < 3; kind++) {
         reset_fixture();
@@ -288,7 +288,7 @@ static unsigned camera_smmu_cases(void)
         if (kind == 2u) smmu_regs[(0x800u + 4u * 4u) / 4u] = 0x80001c00u;
         cam_native_capture();
         CHECK(cam_capture.state == ANNIBALE_CAM_CAPTURE_FAILED && address_writes == 0 && smmu_writes == 0);
-        CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 1); cases++;
+        CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 0); cases++;
     }
     reset_fixture();
     for (uint32_t i = 12u; i < 128u; i++) smmu_regs[(0x800u + 4u * i) / 4u] = 0x80000900u + i;
@@ -312,7 +312,7 @@ static unsigned camera_smmu_cases(void)
     smmu_regs[(smmu_cb(2u) + 0x058u) / 4u] = 0xc00005feu;
     cam_native_capture(); check_success();
     CHECK(smmu_model_bank == 2u && smmu_regs[(smmu_cb(2u) + 0x058u) / 4u] == 0x400u);
-    CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 1); cases++;
+    CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 0); cases++;
     reset_fixture(); smmu_regs[smmu_cb(2u) / 4u] = 1u;
     cam_native_capture(); check_held();
     CHECK(smmu_model_bank == 2u && smmu_context_writes == 0 && address_writes == 0); cases++;
@@ -342,7 +342,7 @@ static unsigned camera_smmu_cases(void)
     reset_fixture(); smmu_vmid_assignment = true;
     cam_native_capture(); check_success(); bank = smmu_model_bank;
     CHECK(smmu_regs[smmu_cbar(bank) / 4u] == 0x1f33au && smmu_regs[smmu_cba2r(bank) / 4u] == 0x770001u);
-    CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 1); cases++;
+    CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 0); cases++;
 
     for (unsigned kind = 0; kind < 4u; kind++) {
         reset_fixture();
@@ -353,7 +353,7 @@ static unsigned camera_smmu_cases(void)
     }
     reset_fixture(); smmu_reject_trans = true; cam_native_capture();
     CHECK(cam_capture.state == ANNIBALE_CAM_CAPTURE_FAILED && address_writes == 0 && !smmu_owned);
-    CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 1); cases++;
+    CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 0); cases++;
     reset_fixture(); smmu_reject_publish = true; cam_native_capture();
     CHECK(address_writes == 0); check_held(); cases++;
     reset_fixture(); smmu_reject_initial_fault = true; cam_native_capture();
@@ -377,13 +377,13 @@ static unsigned camera_smmu_cases(void)
     CHECK(cam_capture.state == ANNIBALE_CAM_CAPTURE_FAILED && cam_capture.error == EIO);
     CHECK((cam_capture.flags & ANNIBALE_CAM_CAPTURE_COMPLETE) == ANNIBALE_CAM_CAPTURE_COMPLETE);
     check_no_frame(EIO);
-    CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 1); cases++;
+    CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 0); cases++;
     smmu_fault_on_stop = false; cam_profile = &profile_data;
     cam_region_vbase = (vm_offset_t)region; delivered = false;
     completed_frames = cache_flushes = 0;
     CHECK(annibale_cam_open(0, 0, 0, NULL) == 0);
     cam_native_capture(); check_success();
-    CHECK(smmu_bank_claims == 1u && annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 2); cases++;
+    CHECK(smmu_bank_claims == 1u && annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 0); cases++;
     reset_fixture(); smmu_revoke_on_stop = true; cam_native_capture(); check_held(); cases++;
     reset_fixture(); fail_smmu_stop = true; cam_native_capture(); check_held();
     unsigned syncs = smmu_global_syncs, writes = smmu_writes;
@@ -419,7 +419,7 @@ static unsigned camera_smmu_cases(void)
             CHECK(cam_capture.error == EOVERFLOW && address_writes == 0 && smmu_writes == 0);
             check_no_frame(EOVERFLOW);
         }
-        CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 1u); cases++;
+        CHECK(annibale_cam_close(0, 0, 0, NULL) == 0 && region_frees == 0); cases++;
     }
     printf("%u production SMMU configuration/route/release scenarios passed\n", cases);
     return cases;

@@ -95,6 +95,7 @@ def main():
         (directory / "sys/ioccom.h").write_text("#define _IOR(g, n, t) 0\n")
         shutil.copyfile(ROOT / "xnu/files/bsd/sys/annibale_camera.h", directory / "annibale_camera.h")
         shutil.copyfile(DRIVER / "annibale_camera_exposure.inc", directory / "annibale_camera_exposure.inc")
+        shutil.copyfile(DRIVER / "annibale_camera_pdaf.inc", directory / "annibale_camera_pdaf.inc")
         shutil.copyfile(Path(__file__).with_name("annibale-camera-smmu.fixture.c"), directory / "annibale-camera-smmu.fixture.c")
         (directory / "fixture.c").write_text("#include <errno.h>\n" + constants + "\n" + fixture)
         (directory / "annibale_camera_native.inc").write_text(native)

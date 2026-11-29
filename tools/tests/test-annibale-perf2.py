@@ -15,6 +15,8 @@ AIR_PRIV_H = (AIR / "air_metal_resource_private.h").read_text()
 AIR_TEX_INC = (AIR / "air_metal_texture.inc").read_text()
 AIR_COMP_INC = (AIR / "air_metal_compute.inc").read_text()
 AIR_METAL_C = (AIR / "air_metal.c").read_text()
+AIR_REFLECT_INC = (AIR / "air_metal_reflect_vertex.inc").read_text()
+AIR_RENDER_INC = (AIR / "air_metal_render_create.inc").read_text()
 
 # Static guards against regressing the global spinlock / race in AnnibaleMetalComputePipeline.
 assert "rw_compute_limits_lock" not in PIPE_INC, "global spinlock must not wrap compute_materialize"
@@ -22,18 +24,24 @@ assert "uint32_t _limitsMaterialized;" in METAL_M, "_limitsMaterialized must be 
 
 # Static guards that air_to_nir runs outside rwa_lock on deferred compute and render/module queries.
 comp_create = AIR_COMP_INC[AIR_COMP_INC.index("compute_create(") : AIR_COMP_INC.index("struct rwa_compute *\nrwa_compute_create(")]
-assert comp_create.index("air_to_nir(") < comp_create.index("RWA_LOCKED"), "compute_create must run air_to_nir outside rwa_lock"
-mod_tex = AIR_METAL_C[AIR_METAL_C.index("rwa_module_textures(") : AIR_METAL_C.index("rwa_module_argbufs(")]
+assert comp_create.index("rwa_air_to_nir_cached(") < comp_create.index("RWA_CSO_CREATE_LOCKED"), "compute_create must run air_to_nir before taking the CSO create lock"
+assert "RWA_LOCKED" not in comp_create.replace("RWA_CSO_CREATE_LOCKED", ""), "compute_create must not take rwa_lock"
+mod_tex = AIR_REFLECT_INC[AIR_REFLECT_INC.index("rwa_module_textures(") : AIR_REFLECT_INC.index("rwa_module_argbufs(")]
 assert "RWA_LOCKED" not in mod_tex, "rwa_module_textures must not take rwa_lock"
-mod_arg = AIR_METAL_C[AIR_METAL_C.index("rwa_module_argbufs(") : AIR_METAL_C.index('#include "air_metal_depth_stencil.inc"')]
+mod_arg = AIR_REFLECT_INC[AIR_REFLECT_INC.index("rwa_module_argbufs(") :]
 assert "RWA_LOCKED" not in mod_arg, "rwa_module_argbufs must not take rwa_lock"
-render_create = AIR_METAL_C[AIR_METAL_C.index("rwa_render_create_linked(") : AIR_METAL_C.index("rwa_render_destroy(")]
-assert render_create.index("air_to_nir(", render_create.index("fragment_bitcode")) < render_create.index("create_stage_cso("), "render_create must run air_to_nir before stage CSO lock"
-assert render_create.index("prepare_stage_nir(") < render_create.index("{\n   RWA_LOCKED;"), "render_create must run prepare_stage_nir outside rwa_lock"
+render_create = AIR_RENDER_INC[AIR_RENDER_INC.index("rwa_render_create_linked(struct") : AIR_RENDER_INC.index("rwa_render_destroy(")]
+gallium_states = AIR_RENDER_INC[AIR_RENDER_INC.index("render_create_gallium_states(") : AIR_RENDER_INC.index("rwa_render_create_linked(struct")]
+first_cso = render_create.index("cso_ok = render_create_gallium_states(")
+last_cso = render_create.rindex("cso_ok = render_create_gallium_states(")
+assert render_create.index("rwa_air_to_nir_cached(", render_create.index("fragment_bitcode")) < render_create.index("prepare_stage_nir("), "render_create must run air_to_nir before preparing stage NIR"
+assert render_create.index("prepare_stage_nir(") < first_cso < render_create.index("RWA_CSO_CREATE_LOCKED;") < last_cso, "render_create must run prepare_stage_nir outside any lock and take the CSO create lock only around gallium state creation"
+assert render_create.rindex("RWA_LOCKED;") < first_cso, "software path rwa_lock must only wrap gallium state creation"
 assert "make_stage_cso(" not in render_create, "render_create must use lock-free prepare_stage_nir + locked create_stage_cso"
-assert "rwa_quad_vbuf_ref(" in render_create, "render_create must share device->quad_vbuf"
+assert "create_stage_cso(" in gallium_states, "gallium state helper must create the stage CSOs"
+assert "rwa_quad_vbuf_ref(" in gallium_states, "render_create must share device->quad_vbuf"
 assert "RWA_LOCKED;\n   if (!shape)" not in render_create, "rwa_render_create_linked must not lock the entire function"
-assert "{\n   RWA_LOCKED;\n   if (fetched)" in render_create and "return render;\n   }\n\nfail:" in render_create, "render_create final RWA_LOCKED must be scoped in a block before fail:"
+assert "   }\n   if (!cso_ok)\n      goto fail;" in render_create and "return render;\n\nfail:" in render_create, "render_create CSO lock must be scoped in a block before fail:"
 
 # Extract production Mesa refresh + writeback helpers.
 air_wb_helpers = AIR_PRIV_H[
@@ -42,6 +50,14 @@ air_wb_helpers = AIR_PRIV_H[
 ]
 air_forget = AIR_TEX_INC[
     AIR_TEX_INC.index("static void\nbuffer_textures_forget") :
+    AIR_TEX_INC.index("static size_t\nbuffer_texture_span")
+]
+air_collect = AIR_TEX_INC[
+    AIR_TEX_INC.index("static bool\nrwa_try_retain_u") :
+    AIR_TEX_INC.index("/* The textures laid over this buffer keep a borrowed pointer")
+]
+air_refresh = AIR_TEX_INC[
+    AIR_TEX_INC.index("void\nrwa_buffer_textures_refresh") :
     AIR_TEX_INC.index("static bool\ntexture_ensure_sampler_view")
 ]
 
@@ -53,7 +69,7 @@ cp_methods = PIPE_INC[cp_start:cp_end]
 # Extract production compute pipe-cache functions from annibalemetal_pipecache.inc.
 cache_add = CACHE_INC[
     CACHE_INC.index("static void\nrw_pipe_add_bytes") :
-    CACHE_INC.index("static void\nrw_pipe_key(")
+    CACHE_INC.index("/* The key over byte input rather than NSData")
 ]
 cache_compute = CACHE_INC[
     CACHE_INC.index("struct rw_compute_pipe_entry {") :
@@ -370,6 +386,9 @@ AIR_WB_HARNESS = rf'''
 static pthread_mutex_t rwa_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 static void rwa_unlock_scope(int *unused) {{ (void)unused; pthread_mutex_unlock(&rwa_lock); }}
 #define RWA_LOCKED int rwa_locked_ __attribute__((cleanup(rwa_unlock_scope))) = (pthread_mutex_lock(&rwa_lock), 0); (void)rwa_locked_
+static pthread_mutex_t rwa_buffer_textures_lock = PTHREAD_MUTEX_INITIALIZER;
+static void rwa_btex_unlock_scope(int *unused) {{ (void)unused; pthread_mutex_unlock(&rwa_buffer_textures_lock); }}
+#define RWA_BTEX_LOCKED int rwa_btex_l_ __attribute__((cleanup(rwa_btex_unlock_scope))) = (pthread_mutex_lock(&rwa_buffer_textures_lock), 0); (void)rwa_btex_l_
 
 struct rwa_buffer;
 struct rwa_texture;
@@ -379,6 +398,8 @@ struct rwa_buffer_texture {{
 	struct rwa_buffer *source;
 	size_t offset;
 	unsigned row_bytes;
+	unsigned refs;
+	bool unlinked;
 	bool written;
 }};
 struct rwa_device {{
@@ -387,12 +408,15 @@ struct rwa_device {{
 }};
 struct rwa_buffer {{
 	struct rwa_device *device;
+	unsigned references;
 	uint32_t payload;
 }};
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 struct rwa_texture_shape {{ unsigned pixel_format; }};
 struct rwa_texture {{
 	struct rwa_texture *storage_owner;
 	struct rwa_texture *chroma;
+	unsigned references;
 	bool yuv_full_range, yuv_bt709, yuv_bt2020;
 	uint64_t write_seq;
 	struct rwa_device *device;
@@ -427,6 +451,13 @@ static int buffer_texture_download(struct rwa_buffer_texture *b, char *why, size
 
 {air_forget}
 
+static void rwa_texture_destroy(struct rwa_texture *t) {{ if (t) __atomic_sub_fetch(&t->references, 1u, __ATOMIC_ACQ_REL); }}
+static void rwa_buffer_destroy(struct rwa_buffer *b) {{ if (b) __atomic_sub_fetch(&b->references, 1u, __ATOMIC_ACQ_REL); }}
+
+{air_collect}
+
+{air_refresh}
+
 struct lock_probe_ctx {{
 	struct rwa_device *dev;
 	atomic_uint holder_locked;
@@ -453,7 +484,9 @@ static void test_writeback_fastpath(void)
 	struct rwa_buffer_texture *bks[4] = {{ 0 }};
 	for (int i = 0; i < 4; i++) {{
 		bufs[i].device = &dev;
+		bufs[i].references = 1;
 		texs[i].device = &dev;
+		texs[i].references = 1;
 		bks[i] = calloc(1, sizeof(*bks[i]));
 		bks[i]->texture = &texs[i];
 		bks[i]->source = &bufs[i];

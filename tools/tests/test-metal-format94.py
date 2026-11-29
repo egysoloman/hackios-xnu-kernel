@@ -270,7 +270,12 @@ def build(preserve, revision):
     types = "\n".join(body(main, "struct " + name + " {") + ";" for name in [
         "rwa_texture_shape", "rwa_vertex_attribute", "rwa_vertex_layout", "rwa_color_blend",
         "rwa_render_shape", "rwa_render_info"])
-    code = PREFIX + types + HARNESS
+    # The buffer-texture path calls the optional G32 probe (annibalemetal_g32_probe.inc), which is off here.
+    probe = ("\nstatic unsigned rw_g32_probe_limit(void) { return 0; }\n"
+             "static void rw_g32_probe_buf_tex(const struct rwa_texture_shape *shape, const void *buf_bytes,\n"
+             "    size_t buf_len, size_t offset, size_t row_bytes, int ok) {\n"
+             "    (void)shape; (void)buf_bytes; (void)buf_len; (void)offset; (void)row_bytes; (void)ok;\n}\n")
+    code = PREFIX + types + probe + HARNESS
     code += "\n@implementation AnnibaleMetalDevice\n"
     code += "- (struct rwa_device *)mesaDevice { return _mesa; }\n"
     code += '- (id)fail:(NSError **)e with:(NSString *)s { if(e) *e=[NSError errorWithDomain:s code:1 userInfo:nil]; return nil; }\n'

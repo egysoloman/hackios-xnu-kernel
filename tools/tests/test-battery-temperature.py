@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BATTERY = "xnu/files/bsd/dev/annibale/annibale_battery.c"
 STATE = "xnu/files/bsd/dev/annibale/annibale_battery_state.c"
 IOKIT = "xnu/files/iokit/Kernel/AnnibaleBattery.cpp"
-CASES = 38
+CASES = 40
 
 
 def function(source, name):
@@ -163,10 +163,14 @@ static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *abs) { *abs = ns;
 static void lck_mtx_lock(int *) {}
 static void lck_mtx_unlock(int *) {}
 static int pmic_glink_lock;
+typedef void *event_t;
+static unsigned wakeups;
+static void thread_wakeup(event_t) { wakeups++; }
+static bool battery_soon;
 static int battery_trace;
 static uint32_t trace_refused;
 static const uint8_t trace_registers[TRACE_REGISTERS] = {0x0a, 0x14, 0x30, 0x32};
-static void battery_trace_sample(const uint16_t *, const uint16_t *, const annibale_battery_state *, bool,
+static void battery_trace_sample(const uint16_t *, const uint16_t *, const annibale_battery_state *, int,
     uint32_t, uint32_t) {}
 static uint32_t saved_cfg[2], saved_io[2], input_cfg[2];
 static uint32_t dwc3[0x200];
@@ -199,9 +203,17 @@ static bool qbg_read_fallback(uint16_t *soc, uint16_t *mv, int16_t *ma) {
 }
 static charge_limits last_limits;
 static bool last_limits_given;
+/* what the DSP answers while a sample's requests go out: (property, value), of 0x21011 the first PDO's mA */
+static std::vector<std::pair<uint32_t, int32_t>> replies;
+void annibale_pmic_glink_rx(const void *data, uint32_t len);
 static void stub_poll_and_control(const charge_limits *limits) {
     charging_calls++; last_limits_given = limits != nullptr;
     if (limits) last_limits = *limits;
+    for (const auto &[property, value] : replies) {
+        uint32_t message[70] = {32778u, 1, 1, property, 0, 7, (uint32_t)value};
+        if (property == 0x21011) { message[6] = 5000; message[7] = 5000; message[8] = (uint32_t)value; }
+        annibale_pmic_glink_rx(message, sizeof(message));
+    }
 }
 struct sent { uint32_t opcode, property, value; };
 static std::vector<sent> sent_log;
@@ -222,6 +234,7 @@ static int record_tx(const void *data, uint32_t len) {
     code += "\nstatic void\n" + function(battery, "pmic_glink_write_limits")
     code += "\nstatic void\n" + function(battery, "pmic_glink_poll_and_control")
     code += "\nvoid\n" + function(battery, "annibale_pmic_glink_rx")
+    code += "\nstatic bool\n" + function(battery, "mca_since")
     code += "\nstatic bool\n" + function(battery, "mca_recent")
     code += "\nstatic int\n" + function(battery, "shown_percent")
     code += "\nstatic bool\n" + function(battery, "usb_host_link")
@@ -418,12 +431,19 @@ int main(int argc, char **argv) {
         answer(1, 0x9999, 0, 1);
         assert(mca_recent(MCA_VBUS, &v) && v == 120000);
     } else if (which == 25) {
-        assert(external_power(true, 5144000, -139000, false));      /* a supply weaker than the phone */
-        assert(!external_power(true, 0, -400000, true));            /* VBUS decides over the link */
-        assert(!external_power(true, 120000, -30000, false));
-        assert(external_power(true, 0, 80000, false));              /* charge flows in */
-        assert(external_power(false, 0, -300000, true) && !external_power(false, 0, -300000, false));
-        assert(external_power(false, 0, 60000, false) && !external_power(false, 0, 49000, false));
+        for (bool now : {true, false}) {        /* VBUS answered to this sample or to an earlier one */
+            assert(external_power(now, true, 5144000, false, -139000, false));  /* a supply weaker than the phone */
+            assert(!external_power(now, true, 0, false, -400000, true));        /* VBUS decides over the link */
+            assert(!external_power(now, true, 120000, false, -30000, false));
+            assert(external_power(now, true, 0, false, 80000, false));          /* charge flows in */
+        }
+        assert(external_power(false, false, 0, false, -300000, true) && !external_power(false, false, 0, false, -300000, false));
+        assert(external_power(false, false, 0, false, 60000, false) && !external_power(false, false, 0, false, 49000, false));
+        /* the DSP's word that nothing is attached: over the gauge's current and an older VBUS, not over VBUS now */
+        assert(!external_power(true, true, 6000, true, 548000, false));
+        assert(!external_power(false, true, 5100000, true, -100000, true));
+        assert(!external_power(false, false, 0, true, 80000, true));
+        assert(external_power(true, true, 5000000, true, -100000, false));
         /* without the charger's state the current decides */
         assert(charge_status(false, -1, 200000, 100) == 2 && charge_status(true, -1, 200000, 95) == 1);
         assert(charge_status(true, -1, -139000, 99) == 3 && charge_status(true, -1, -5000, 100) == 4);
@@ -641,6 +661,59 @@ int main(int argc, char **argv) {
             charge_limits_for(2500, ovp_mv[i], 3, 0, &latch, &l);
             assert(l.enable == ovp_on[i] && l.ichg_ma == 2000);
         }
+    } else if (which == 38) {
+        /* notifications: Xiaomi's (272 bytes: the notification and its value) and Qualcomm's (16 bytes) */
+        uint32_t xiaomi[68] = {32778u, 2, 0, 0, 1};
+        annibale_pmic_glink_rx(xiaomi, sizeof(xiaomi));
+        assert(pmic_glink_state.notified && pmic_glink_state.notices == 1 && wakeups == 1);
+        assert(pmic_glink_state.notice_op == 0 && pmic_glink_state.notice_id == 0 && pmic_glink_state.notice_value == 1);
+        pmic_glink_state.notified = false;
+        uint32_t qualcomm[4] = {32778u, 2, 7, 0x32};
+        annibale_pmic_glink_rx(qualcomm, sizeof(qualcomm));
+        assert(pmic_glink_state.notified && pmic_glink_state.notices == 2 && wakeups == 2);
+        assert(pmic_glink_state.notice_op == 7 && pmic_glink_state.notice_id == 0x32 && pmic_glink_state.notice_value == 0);
+        uint32_t other[68] = {32777u, 2, 0, 0, 1}, short_notice[3] = {32778u, 2, 7};
+        annibale_pmic_glink_rx(other, sizeof(other));
+        annibale_pmic_glink_rx(short_notice, sizeof(short_notice));
+        assert(pmic_glink_state.notices == 2 && wakeups == 2);
+        for (const mca_answer &kept : pmic_glink_state.mca) assert(kept.at == 0 && kept.written_at == 0);
+        int32_t v = 0;
+        fake_now = 1000; answer(1, 0x20002, 0, 5144000);                    /* answers still kept, no wake */
+        assert(mca_recent(MCA_VBUS, &v) && v == 5144000 && pmic_glink_state.notices == 2 && wakeups == 2);
+    } else if (which == 39) {
+        /* a PD charger plugged in and pulled out as in s2i, the DSP answering while the requests go out */
+        const std::vector<std::pair<uint32_t, int32_t>> none = {{0x20002, 6000}, {0x2001, 7}, {0x2000c, 0}, {0x21011, 0}};
+        const std::vector<std::pair<uint32_t, int32_t>> pd = {{0x20002, 4940000}, {0x2001, 3}, {0x2000c, 11}, {0x21011, 3000}};
+        fake_now = 1000; usb_link(false); replies = none;
+        gauge(60, -102, 3600, 6000); check_charger(0, 2, 62, false); assert(battery_soon);      /* the first */
+        fake_now += 5 * NSEC_PER_SEC; check_charger(0, 2, 62, false); assert(!battery_soon);
+        /* plugged in: published at once, the limits for the type it answered once more a second later */
+        fake_now += 5 * NSEC_PER_SEC; replies = pd;
+        gauge(60, -541, 3600, 6000); check_charger(1, 1, 62, false); assert(battery_soon);
+        fake_now += NSEC_PER_SEC; gauge(60, 548, 3600, 6000);
+        check_charger(1, 1, 62, false, 1600, 3000); assert(!battery_soon);
+        /* another PDO or type alone, the supply and charging the same: once more for its limits */
+        fake_now += 5 * NSEC_PER_SEC; replies = {{0x20002, 4940000}, {0x2001, 3}, {0x2000c, 11}, {0x21011, 1500}};
+        check_charger(1, 1, 62, false, 1600, 3000); assert(battery_soon);
+        fake_now += NSEC_PER_SEC; check_charger(1, 1, 62, false, 1500, 3000); assert(!battery_soon);
+        fake_now += 5 * NSEC_PER_SEC; replies = {{0x20002, 4940000}, {0x2001, 3}, {0x2000c, 10}, {0x21011, 1500}};
+        check_charger(1, 1, 62, false, 1500, 3000); assert(battery_soon);
+        /* pulled out: the gauge's current from before does not keep the supply */
+        fake_now += 5 * NSEC_PER_SEC; replies = none;
+        check_charger(0, 2, 62, false, 1500, 3000); assert(battery_soon);
+        fake_now += NSEC_PER_SEC; check_charger(0, 2, 62, false); assert(!battery_soon);
+        /* the type found again with VBUS there, and charging paused on a computer's port: still a supply */
+        fake_now += 5 * NSEC_PER_SEC; replies = {{0x20002, 5000000}, {0x2001, 3}, {0x2000c, 1}, {0x21011, 0}};
+        gauge(60, 200, 3600, 6000); check_charger(1, 1, 62, false);
+        fake_now += NSEC_PER_SEC; replies = {{0x20002, 5000000}, {0x2001, 7}, {0x2000c, 0}, {0x21011, 0}};
+        check_charger(1, 3, 62, false, 500, 500); assert(battery_soon);
+        fake_now += NSEC_PER_SEC; replies = {{0x20002, 5100000}, {0x2001, 7}, {0x2000c, 1}, {0x21011, 0}};
+        gauge(60, -100, 3600, 6000); check_charger(1, 3, 62, false);
+        /* VBUS not answered: no type and the charger disabled decide without MCA_RECENT_NS of the last VBUS */
+        fake_now += NSEC_PER_SEC; replies = {{0x2001, 7}, {0x2000c, 0}};
+        check_charger(0, 2, 62, false, 500, 500);
+        fake_now += NSEC_PER_SEC; replies = {};                              /* nothing answered: the last VBUS */
+        check_charger(1, 3, 62, false);
     } else {
         /* the raw charge at the edges of the shown 99% and 100%, and what is published with it */
         assert(shown_percent(6092, 6397, 96) == 99 && shown_percent(6205, 6397, 97) == 99);

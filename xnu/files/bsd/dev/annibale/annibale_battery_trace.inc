@@ -14,7 +14,8 @@
  *   avg bs cv cc  AverageCurrent mA, BatteryStatus (FC bit 5, DSG bit 6), ChargingVoltage mV and
  *                 ChargingCurrent mA (what the gauge asks the charger for); absent when not read
  *   shown ext st  the published percentage, external supply, POWER_SUPPLY_STATUS
- *   vbus          1 when a recent VBUS answer took part in the decision
+ *   vbus          2 when this sample's VBUS answer took part in the decision, 1 an earlier one within
+ *                 MCA_RECENT_NS, 0 none
  *   dctl dsts     DWC3 DCTL and DSTS
  *   pPPID=        registers 0x06..0x0b, 0x10 and 0x46 of PMIH010X 0x726, CHGR by piano_mca.c's charge
  *                 enable at 0x2646 (0x06 the charger state); "--" for a failed read
@@ -24,6 +25,7 @@
  *   ffff taken    since boot: gauge words read as 0xffff and read again, and line changes that found a
  *                 gauge pin switched to another function (gauge_word(), line())
  *   refused       requests the DSP channel refused since boot
+ *   notify        DSP notifications since boot and the last one's notification (annibale_pmic_glink_rx())
  */
 #define TRACE_PATH              "/private/var/root/battery-trace.log"
 #define TRACE_LINES             2880
@@ -36,7 +38,6 @@ static bool trace_starting;             /* the session's header is still to be w
 static unsigned trace_lines;
 static uint32_t trace_refused;
 static bool trace_said;
-static struct spmi_peripheral trace_chgr = { .ppid = 0x726 };     /* found by trace_header() */
 
 SYSCTL_DECL(_kern_annibale);
 
@@ -122,12 +123,6 @@ trace_header(void)
 		if (map == 0 || ((ppid >> 8) & 0x0f) != 7) {
 			continue;
 		}
-		if (ppid == trace_chgr.ppid) {
-			trace_chgr.apid = (uint16_t)n;
-			trace_chgr.owner = (uint8_t)owner;
-			trace_chgr.chnl_rd = peripheral.chnl_rd;
-			trace_chgr.found = true;
-		}
 		if (spmi_read_reg(&peripheral, 0x04, &type) && spmi_read_reg(&peripheral, 0x05, &subtype)) {
 			used += scnprintf(text + used, TRACE_HEADER_SIZE - used, " p%03x/%u/%u=%02x.%02x",
 			    ppid, n, owner, type, subtype);
@@ -165,12 +160,13 @@ trace_spmi(char *line, size_t size, size_t used, struct spmi_peripheral *mod)
 /* VALUES are sample()'s registers, TRACED trace_registers or NULL when they were not read. */
 static void
 battery_trace_sample(const uint16_t *values, const uint16_t *traced, const struct annibale_battery_state *state,
-    bool vbus_known, uint32_t dctl, uint32_t dsts)
+    int vbus, uint32_t dctl, uint32_t dsts)
 {
 	char line[1536];
 	size_t used = 0;
 	struct mca_answer mca[MCA_KEPT];
 	uint64_t now, ns = 0;
+	uint32_t notices, notice_id;
 	clock_sec_t secs = 0;
 	clock_usec_t usecs = 0;
 
@@ -195,10 +191,12 @@ battery_trace_sample(const uint16_t *values, const uint16_t *traced, const struc
 		    (int16_t)traced[1], traced[0], traced[2], traced[3]);
 	}
 	used += scnprintf(line + used, sizeof(line) - used, " shown=%d ext=%d st=%d vbus=%d dctl=%#010x dsts=%#010x",
-	    (state->percent_hundredths + 50) / 100, state->external, state->status, vbus_known, dctl, dsts);
-	used = trace_spmi(line, sizeof(line), used, &trace_chgr);
+	    (state->percent_hundredths + 50) / 100, state->external, state->status, vbus, dctl, dsts);
+	used = trace_spmi(line, sizeof(line), used, &chgr_mod);
 	lck_mtx_lock(&pmic_glink_lock);
 	memcpy(mca, pmic_glink_state.mca, sizeof(mca));
+	notices = pmic_glink_state.notices;
+	notice_id = pmic_glink_state.notice_id;
 	now = mach_absolute_time();
 	lck_mtx_unlock(&pmic_glink_lock);
 	for (unsigned i = 0; i < MCA_KEPT; i++) {
@@ -212,8 +210,8 @@ battery_trace_sample(const uint16_t *values, const uint16_t *traced, const struc
 			    mca[i].written);
 		}
 	}
-	used += scnprintf(line + used, sizeof(line) - used, " ffff=%u taken=%u refused=%u\n", gauge_ffff, pins_taken,
-	    trace_refused);
+	used += scnprintf(line + used, sizeof(line) - used, " ffff=%u taken=%u refused=%u notify=%u/%u\n", gauge_ffff,
+	    pins_taken, trace_refused, notices, notice_id);
 	if (trace_append(line, used) && ++trace_lines >= TRACE_LINES) {
 		battery_trace = 0;
 		printf("battery: trace ended after %u lines\n", trace_lines);
