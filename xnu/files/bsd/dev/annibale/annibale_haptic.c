@@ -4,10 +4,11 @@
  * arbiter, which Linux reads in drivers/spmi/spmi-pmic-arb.c and which nothing here had spoken to yet.
  *
  * Everything belonging to this phone is from its own device tree (the merged DT of docs/analysis,
- * node qcom,hv-haptics@f000) and from the vendor driver of a phone of this same platform,
- * qcom-hv-haptics.c of kernel_oneplus_sm8750 branch "sixteen" (8759 lines; mainline never took it).
- * Only the sequences a first bring-up needs are distilled here -- open-loop, like Android's own
- * initial state: no closed-loop calibration, no boost regulator control, no interrupts (polled):
+ * node qcom,hv-haptics@f000) and from the vendor driver, qcom-hv-haptics.c (mainline never took it):
+ * first that of a phone of this same platform, kernel_oneplus_sm8750 branch "sixteen", then
+ * Xiaomi's own for this phone, MiCode Xiaomi_Kernel_OpenSource branch annibale-w-oss. The block
+ * answers there as HAP530_HV (revision 5). Only the sequences these uses need are distilled here --
+ * open-loop: no closed-loop calibration, no interrupts (polled):
  *
  *   SPMI       the arbiter of the first bus, spmi@c42d000: core@c400000 (its version, and which
  *              peripheral each channel is, from 0x2000), cnfg@c42d000 (who owns each channel),
@@ -20,29 +21,37 @@
  *              to the driver in steps of 5 us); 1300 mV (vmax-mv) in steps of 50 mV; the brake
  *              pattern ff 3f 1f over eight steps (qcom,brake-pattern), closed-loop brake mode 1,
  *              sine-shaped brake and drive waveforms (both sig-shape 1), sine gain 0.
- *   the motor for iOS (hv_haptic=4)  as for annibale: what iOS plays on its "Actuator" device
- *              (userland/src/audio_plugin.c) is written to /dev/annibale-haptic as samples of one
- *              channel; a waveform after a pause is a tap, one that goes on longer a vibration, the
- *              strength following how loud the samples are. But where the POCO X5 Pro chip plays
- *              Android's own RAM waveforms, this one is driven directly: its pattern engine takes a
- *              single amplitude (DIRECT_PLAY) and drives the motor at that strength, so the
- *              loudness of iOS's waveform becomes the amplitude, refreshed as iOS's goes up and down.
+ *   the motor for iOS (hv_haptic=4)  what iOS plays on its "Actuator" device -- the drive waveform
+ *              of an iPhone's Taptic Engine, rendered by the 'vzzz' device's actuator_general chain --
+ *              is written by the HAL plug-in (userland/src/services/audio_plugin_actuator.inc) to
+ *              /dev/annibale-haptic as 48 kHz samples of one channel, and played as it is: streamed
+ *              into the pattern engine's FIFO as 8 kHz PCM, the way the vendor plays its streamed
+ *              effects (haptics_load_custom_effect: FIFO source, auto resonance off, VMAX of its
+ *              own). The FIFO's VMAX is haptic_vmax_mv (the device tree's wf-vmax-mv, 3600 mV, by
+ *              default; at most its custom_vmax_mv, 8300 mV); annibale_haptic_stream.inc puts a
+ *              burst's first six motor periods on its strength curve and holds the drive to vmax-mv
+ *              after them.
  *
- * Nothing here is done unless a boot-arg asks for it (the POCO X5 Pro motor's `haptic=1..5' is its own):
+ * hv_haptic=N picks how far it goes, 4 when no boot-arg says (the POCO X5 Pro motor's `haptic=1..5' is its own):
  *
  *   hv_haptic=1  a look, reading only: the arbiter's table, the three SPMI peripherals' revisions,
  *                the driver's fault and status registers as Android's driver leaves them.
- *   hv_haptic=2  ... the driver module enabled and configured (faults cleared, VMAX, the motor's
- *                period, brake, waveforms), every write read back; nothing played.
+ *   hv_haptic=2  ... the driver module enabled and configured (faults cleared, VMAX and its
+ *                headroom, the motor's period, brake, waveforms, auto resonance off, the memory
+ *                all FIFO), every write read back; nothing played.
  *   hv_haptic=3  ... and one short direct drive for 30 ms at haptic_amp=N of 255 (0x60 by default):
  *                a blind test run says through the fault register whether the motor moved.
- *   hv_haptic=4  ... and the motor for iOS until the run ends, as the POCO X5 Pro's level 5: /dev/annibale-haptic.
+ *   hv_haptic=4  ... and the motor for iOS until the run ends: /dev/annibale-haptic, iOS's waveform
+ *                streamed into the FIFO at haptic_vmax_mv=N (1300..8300 mV, 3600 by default).
  *
- * Limits, whatever asks: a fault the driver reports (under-voltage, over-current, over-temperature,
- * the boost's short circuit), a write that does not read back, a channel nobody owns for us, and the
- * driver module is disabled and nothing more is done for the rest of the run; no vibration longer
- * than HAPTIC_MAX_MS, after which the motor rests for as long. At the run's end (and on a panic's
- * way out) the driver module is disabled. Nothing is written to the PMIC but this block's registers.
+ * Limits, whatever asks: a fault the driver reports that clearing does not clear (short circuit,
+ * auto resonance error, the high-power rail not ready), a write that does not read back, a channel
+ * nobody owns for us, and the driver module is disabled and nothing more is done for the rest of the
+ * run; no vibration longer than HAPTIC_MAX_MS, after which the motor rests for as long; VMAX never
+ * above the device tree's custom_vmax_mv, and no drive above its vmax-mv beyond TRANSIENT_US of a
+ * burst. The FIFO's data port and the command registers (FAULT_CLR, the FIFO flush) are the writes
+ * that cannot be read back. At the run's end (and on a panic's way out) the driver module is
+ * disabled. Nothing is written to the PMIC but this block's registers.
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -71,7 +80,8 @@ extern bool disable_kprintf_output;
 
 static vm_offset_t arb_core, arb_cnfg, arb_obsrvr;
 static int level;
-static uint32_t amplitude = 0x60;
+static uint32_t amplitude = 0x60;                       /* level 3's DIRECT_PLAY, of 255 at vmax-mv */
+static uint32_t fifo_vmax_mv = WF_VMAX_MV;              /* level 4's VMAX: the FIFO's full scale */
 static bool configured, playing, broken, leaving;
 static bool written;                            /* something was written: the way out disables the module, configured or not */
 
@@ -499,11 +509,13 @@ clear_faults(uint8_t *fault_out)
 		(void)spmi_write16(HAP_DRIVER, HAP_CFG_FAULT_CLR, &clear, 1);
 		(void)hap_read(HAP_DRIVER, HAP_CFG_FAULT_STATUS, &fault, 1);
 	}
-	/* Transient boost UVLO (0x10) on cold rail ramp is non-fatal once boost is enabled */
-	if (fault == HAP_FAULT_BOOST_UVLO) {
-		uint8_t bstatus = 0;
-		(void)hap_read(HAP_BOOST, HAP_BOOST_STATUS, &bstatus, 1);
-		say("haptic: transient boost UVLO 0x10 cleared (bstatus %#02x)\n", bstatus);
+	/* the zero-cross timeout alone: a missed sensing of the motor's back-EMF, not a power fault */
+	if (fault == HAP_FAULT_ZX_TIMEOUT) {
+		static unsigned told;
+
+		if (told++ < TOLD_EVENTS) {
+			say("haptic: zero-cross timeout (fault 0x10) left after clearing: not a power fault, playing on\n");
+		}
 		fault = 0;
 	}
 	if (fault_out != NULL) {
@@ -512,12 +524,21 @@ clear_faults(uint8_t *fault_out)
 	return fault == 0;
 }
 
+/*
+ * The block configured for `level': VMAX vmax-mv for DIRECT_PLAY (level 3) or fifo_vmax_mv for the
+ * FIFO (level 4), and the boost's headroom over it by the vendor's rule for a motor under 15 ohm
+ * (haptics_set_vmax_mv: 500 mV, 1000 mV over 3500 mV, 1500 mV over 7000 mV); auto resonance off,
+ * as the vendor plays both DIRECT_PLAY and its FIFO effects; the whole memory for the FIFO, as the
+ * vendor lays it out with nothing preloaded (haptics_mmap_init).
+ */
 static bool
 configure(void)
 {
 	uint32_t period_us = LRA_PERIOD_US;
 	uint32_t tlra = period_us / 5;
-	uint8_t two[2], eight[8], fault = 0, no_autosd = 0;
+	uint32_t vmax_mv = level == 4 ? fifo_vmax_mv : VMAX_MV;
+	uint32_t headroom_mv = vmax_mv > 7000 ? 1500 : vmax_mv > 3500 ? 1000 : 500;
+	uint8_t two[2], eight[8], fault = 0, no_autosd = 0, value = 0;
 
 	written = true;
 	if (!boost_enable(true)) {
@@ -534,7 +555,13 @@ configure(void)
 		broken = true;
 		return false;
 	}
-	if (!hap_put(HAP_DRIVER, HAP_CFG_VMAX, VMAX_MV / VMAX_STEP_MV, false)) {     /* 1300 mV in 50 mV steps */
+	_Static_assert(VIB_CAL_Z_MOHM < 15000, "the headroom rule below is the vendor's for motors under 15 ohm");
+	if (!hap_put(HAP_DRIVER, HAP_CFG_VMAX, (uint8_t)(vmax_mv / VMAX_STEP_MV), false) ||
+	    !hap_read(HAP_DRIVER, HAP_CFG_VMAX_HDRM, &value, 1) ||
+	    !hap_put(HAP_DRIVER, HAP_CFG_VMAX_HDRM, (uint8_t)((value & 0x80) | headroom_mv / VMAX_HDRM_STEP_MV), false) ||
+	    !hap_read(HAP_DRIVER, HAP_CFG_AUTORES_CFG, &value, 1) ||
+	    !hap_put(HAP_DRIVER, HAP_CFG_AUTORES_CFG, (uint8_t)(value & ~HAP_AUTORES_EN), false) ||
+	    !hap_put(HAP_PATTERN, HAP_PTN_MMAP_FIFO, HAP_MMAP_FIFO_ALL, false)) {
 		return false;
 	}
 	two[0] = (uint8_t)(tlra >> 8);                    /* (the vendor writes the two bytes of 0x5c together, high first; */
@@ -557,12 +584,13 @@ configure(void)
 		return false;
 	}
 	configured = true;
-	say("haptic: the driver and boost converter are configured: %u mV, %u us period (cal f0 %u.%u Hz), brake ff 3f 1f, sine waveforms, module enabled\n",
-	    VMAX_MV, period_us, VIB_CAL_F0_DECIDHZ / 10, VIB_CAL_F0_DECIDHZ % 10);
+	say("haptic: the driver and boost converter are configured: %u mV (headroom %u mV), %u us period (cal f0 %u.%u Hz), "
+	    "brake ff 3f 1f, sine waveforms, auto resonance off, module enabled\n",
+	    vmax_mv, headroom_mv, period_us, VIB_CAL_F0_DECIDHZ / 10, VIB_CAL_F0_DECIDHZ % 10);
 	return true;
 }
 
-/* one direct drive of `ms' at `amp': what level 3 plays, and what a tap of level 4 becomes */
+/* one direct drive of `ms' at `amp': what level 3 plays */
 static bool
 drive(uint8_t amp, uint32_t ms)
 {
@@ -591,12 +619,23 @@ drive(uint8_t amp, uint32_t ms)
 	return true;
 }
 
-/* ---- hv_haptic=4: the motor for iOS (the scheme of the POCO X5 Pro's level 5, onto a direct drive) -------- */
+/* ---- hv_haptic=4: iOS's waveform streamed into the FIFO (its queue and arithmetic: annibale_haptic_stream.inc) ---- */
 
-static volatile uint64_t heard_us, quiet_us, onset_us;
-static volatile uint32_t heard_peak;
-static uint64_t written_frames;
-static unsigned taps, loops, capped;
+#include "annibale_haptic_stream.inc"
+
+static LCK_GRP_DECLARE(haptic_lck_grp, "annibale-haptic");
+static LCK_SPIN_DECLARE(stream_lock, &haptic_lck_grp);
+static struct haptic_stream stream;                     /* everything below it under stream_lock too */
+static uint64_t written_frames, wrote_us, rest_until_us;
+static bool stop_asked;
+static unsigned streams, capped, underruns;
+static struct {                                         /* the current stream, for tell(): serve()'s thread only */
+	uint64_t played_us;                             /* when its play began */
+	uint32_t wrote, took;                           /* its first samples, and what the FIFO said it held then */
+	uint32_t fed;                                   /* samples written into the FIFO */
+	uint32_t rate_hz;                               /* how fast the FIFO took them while it never ran dry */
+	bool dry, writer_stopped;                       /* it ran dry once; its burst ended with iOS no longer writing */
+} run;
 
 static uint64_t
 now_us(void)
@@ -607,7 +646,22 @@ now_us(void)
 	return ns / NSEC_PER_USEC;
 }
 
-/* From the audio server's I/O thread or CLI test writes: never waits. */
+/* a word from the shell rather than samples: printable, a newline at most */
+static bool
+shell_word(const char *word, user_ssize_t length)
+{
+	for (user_ssize_t i = 0; i < length; i++) {
+		if ((word[i] < ' ' || word[i] > '~') && word[i] != '\n') {
+			return false;
+		}
+	}
+	return length > 0;
+}
+
+/*
+ * From the audio server's I/O thread (48 kHz mono samples) or the shell ("0"/"off" stops, "1".."9"
+ * plays a click of that many ninths, "t", "c" or "o" one of six): never waits, queues for serve().
+ */
 static int
 haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
@@ -615,31 +669,33 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	int error = 0;
 
 	if (uio_resid(uio) > 0 && uio_resid(uio) <= 12) {
-		char cmd[16] = { 0 };
-		user_ssize_t len = uio_resid(uio);
+		char word[16] = { 0 };
+		user_ssize_t length = uio_resid(uio);
 
-		if ((error = uiomove(cmd, (int)len, uio)) != 0) {
+		if ((error = uiomove(word, (int)length, uio)) != 0) {
 			return error;
 		}
-		if (cmd[0] == '0' || (cmd[0] == 'o' && cmd[1] == 'f')) {
-			quiet_us = now_us();
-			return 0;
+		lck_spin_lock(&stream_lock);
+		wrote_us = now_us();
+		if (!shell_word(word, length)) {
+			memcpy(samples, word, (size_t)(length & ~(user_ssize_t)1));
+			if (wrote_us >= rest_until_us) {
+				stream_push_pcm(&stream, samples, (uint32_t)(length / 2));
+			}
+			written_frames += (uint64_t)length / 2;
+		} else if (word[0] == '0' || (word[0] == 'o' && word[1] == 'f')) {
+			stop_asked = true;
+			stream_flush(&stream);
+		} else if (((word[0] >= '1' && word[0] <= '9') || word[0] == 't' || word[0] == 'c' || word[0] == 'o') &&
+		    wrote_us >= rest_until_us) {
+			stream_push_click(&stream, word[0] >= '1' && word[0] <= '9' ? (uint32_t)(word[0] - '0') : 6);
 		}
-		if ((cmd[0] >= '1' && cmd[0] <= '9') || cmd[0] == 't' || cmd[0] == 'c' || cmd[0] == 'o') {
-			uint64_t now = now_us();
-			uint32_t scale = (cmd[0] >= '1' && cmd[0] <= '9') ? (uint32_t)(cmd[0] - '0') : 6;
-
-			onset_us = now > SETTLE_US ? now - SETTLE_US : 1;
-			heard_us = now;
-			heard_peak = scale * 3600;
-			written_frames++;
-			thread_wakeup((event_t)&heard_us);
-			return 0;
-		}
+		lck_spin_unlock(&stream_lock);
+		thread_wakeup((event_t)&stream);
+		return 0;
 	}
 	while (uio_resid(uio) >= 2) {
 		user_ssize_t bytes = uio_resid(uio);
-		uint32_t peak = 0;
 
 		if (bytes > (user_ssize_t)sizeof(samples)) {
 			bytes = sizeof(samples);
@@ -648,32 +704,19 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		if ((error = uiomove((caddr_t)samples, (int)bytes, uio)) != 0) {
 			break;
 		}
-		for (unsigned i = 0; i < bytes / 2; i++) {
-			uint32_t v = samples[i] < 0 ? (uint32_t)-(int32_t)samples[i] : (uint32_t)samples[i];
-
-			peak = v > peak ? v : peak;
+		lck_spin_lock(&stream_lock);
+		wrote_us = now_us();
+		if (wrote_us >= rest_until_us) {
+			stream_push_pcm(&stream, samples, (uint32_t)(bytes / 2));
 		}
 		written_frames += (uint64_t)bytes / 2;
-		if (peak > SILENT_BELOW) {
-			uint64_t now = now_us();
-
-			if (heard_us == 0 || quiet_us > heard_us || now - heard_us >= ACTIVE_US) {
-				onset_us = now;
-				heard_peak = 0;
-			}
-			heard_us = now;
-			if (peak > heard_peak) {
-				heard_peak = peak;
-			}
-			thread_wakeup((event_t)&heard_us);
-		} else {
-			quiet_us = now_us();
-		}
+		lck_spin_unlock(&stream_lock);
 	}
 	if (uio_resid(uio) == 1) {
 		char c = 0;
 		(void)uiomove(&c, 1, uio);
 	}
+	thread_wakeup((event_t)&stream);
 	return error;
 }
 
@@ -689,25 +732,182 @@ static const struct cdevsw haptic_cdevsw = {
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
-/*
- * How strong to drive with what iOS plays: the POCO X5 Pro driver's reasoning, onto an amplitude of 255 --
- * from a third of iOS's full scale at the haptic_amp of the boot-arg, down to five eighths of it for
- * the softest feedbacks, never above.
- */
-static uint8_t
-amplitude_for(uint32_t peak)
+/* How many samples the FIFO holds, unplayed (FIFO_REAL_TIME_STS, selected by fifo_start()). */
+static bool
+fifo_level(uint32_t *filled)
 {
-	uint32_t low = amplitude * 5 / 8, third = 32767 / 3;
+	uint8_t data[2] = { 0, 0 };
 
-	return (uint8_t)(peak >= third ? amplitude : low + (amplitude - low) * peak / third);
+	if (!hap_read(HAP_DRIVER, HAP_CFG_STATUS_DATA, data, 2)) {
+		return false;
+	}
+	*filled = (uint32_t)(data[0] & HAP_FIFO_FILL_MSB_MASK) << 8 | data[1];
+	return true;
 }
 
+/*
+ * What is queued into the FIFO, as far as it has room and STREAM_FEED_MAX a pass, four samples a
+ * write as the vendor writes mid-stream (haptics_update_memory_data); a last partial group is padded
+ * with silence once iOS's burst is over. *filled: what the FIFO held before; *wrote: what went in.
+ */
+static bool
+fifo_feed(bool ending, uint32_t *filled, uint32_t *wrote)
+{
+	int8_t samples[STREAM_FEED_MAX + HAP_FIFO_DIN_NUM] = { 0 };
+	uint32_t room, n;
+
+	if (!fifo_level(filled)) {
+		return false;
+	}
+	room = *filled < HAP_FIFO_BYTES ? HAP_FIFO_BYTES - *filled : 0;
+	room = room < STREAM_FEED_MAX ? room - room % HAP_FIFO_DIN_NUM : STREAM_FEED_MAX;
+	lck_spin_lock(&stream_lock);
+	n = stream_queued(&stream) < room ? stream_queued(&stream) : room;
+	if (!ending) {
+		n -= n % HAP_FIFO_DIN_NUM;
+	}
+	n = stream_take(&stream, samples, n);
+	lck_spin_unlock(&stream_lock);
+	*wrote = n + (HAP_FIFO_DIN_NUM - n % HAP_FIFO_DIN_NUM) % HAP_FIFO_DIN_NUM;
+	for (uint32_t i = 0; i < n; i += HAP_FIFO_DIN_NUM) {
+		const char *problem = spmi_write16(HAP_PATTERN, HAP_PTN_FIFO_DIN, (const uint8_t *)&samples[i], HAP_FIFO_DIN_NUM);
+
+		if (problem != NULL) {
+			say("haptic: writing the FIFO gave: %s\n", problem);
+			broken = true;
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * A stream begins, the vendor's haptics_set_fifo and haptics_enable_play for a FIFO effect: faults
+ * cleared, the FIFO's rate 8 kHz, the RC clock calibrated by hand as the vendor does for kHz rates
+ * (with the device tree's lra-f0-cal-count, its count when no f0 is measured), the FIFO flushed, its
+ * fill status selected, the first samples in, then the play. What the FIFO says it holds before the
+ * play, and how fast it empties after (serve()), go into the stream's line.
+ */
+static bool
+fifo_start(bool ending)
+{
+	uint8_t rate = 0, cal = 0, back[2] = { 0, 0 }, flush = HAP_MEM_FLUSH_RELOAD;
+	const uint8_t count[2] = { RC_CLK_CAL_COUNT >> 8, RC_CLK_CAL_COUNT & 0xff };
+	uint32_t filled = 0;
+
+	if (!clear_faults(NULL)) {
+		say("haptic: a fault stays set before a stream: giving up on the motor\n");
+		broken = true;
+		return false;
+	}
+	if (!hap_read(HAP_PATTERN, HAP_PTN_FIFO_PLAY_RATE, &rate, 1) ||
+	    !hap_put(HAP_PATTERN, HAP_PTN_FIFO_PLAY_RATE, (uint8_t)((rate & ~HAP_FIFO_RATE_MASK) | HAP_FIFO_RATE_8KHZ), true)) {
+		return false;
+	}
+	if (spmi_write16(HAP_DRIVER, HAP_CFG_RC_CLK_CAL_COUNT, count, 2) != NULL ||
+	    !hap_read(HAP_DRIVER, HAP_CFG_RC_CLK_CAL_COUNT, back, 2) || (back[0] & 0x03) != count[0] || back[1] != count[1]) {
+		say("haptic: the RC clock's count %#x read back %#x\n", RC_CLK_CAL_COUNT, (unsigned)(back[0] & 0x03) << 8 | back[1]);
+		broken = true;
+		return false;
+	}
+	if (!hap_read(HAP_DRIVER, HAP_CFG_CAL_EN, &cal, 1) ||
+	    !hap_put(HAP_DRIVER, HAP_CFG_CAL_EN, (uint8_t)((cal & ~HAP_CAL_RC_CLK_MASK) | HAP_CAL_RC_CLK_MANUAL), true)) {
+		return false;
+	}
+	if (spmi_write16(HAP_PATTERN, HAP_PTN_MEM_OP_ACCESS, &flush, 1) != NULL) {
+		say("haptic: flushing the FIFO did not go through\n");
+		broken = true;
+		return false;
+	}
+	if (!hap_put(HAP_PATTERN, HAP_PTN_MEM_OP_ACCESS, 0, true) ||
+	    !hap_put(HAP_DRIVER, HAP_CFG_MOD_STATUS_XT, HAP_STATUS_FIFO_XT, true) ||
+	    !hap_put(HAP_DRIVER, HAP_CFG_MOD_STATUS_SEL, HAP_STATUS_FIFO_SEL, true) ||
+	    !fifo_feed(ending, &filled, &run.wrote) || !fifo_level(&run.took)) {
+		return false;
+	}
+	/* SPMI_PLAY as the vendor's haptics_enable_play writes it for a FIFO effect: the source and PLAY_EN */
+	if (!hap_put(HAP_DRIVER, HAP_CFG_SPMI_PLAY, HAP_PLAY | HAP_SRC_FIFO, true)) {
+		return false;
+	}
+	playing = true;
+	run.played_us = now_us();
+	run.fed = run.wrote;
+	run.rate_hz = 0;
+	run.dry = run.writer_stopped = false;
+	return true;
+}
+
+/*
+ * A stream ends, the vendor's haptics_stop_fifo_play: the play off, its brake given the brake
+ * pattern's three periods and one more (haptics_wait_brake_complete's margin), the FIFO's rate and
+ * the RC clock's calibration back to what every other source uses.
+ */
+static bool
+fifo_stop(void)
+{
+	uint8_t rate = 0, cal = 0;
+
+	if (!hap_put(HAP_DRIVER, HAP_CFG_SPMI_PLAY, HAP_SRC_FIFO, true)) {
+		return false;
+	}
+	playing = false;
+	wait_ms(4 * LRA_PERIOD_US / 1000 + 1);
+	return hap_read(HAP_PATTERN, HAP_PTN_FIFO_PLAY_RATE, &rate, 1) &&
+	       hap_put(HAP_PATTERN, HAP_PTN_FIFO_PLAY_RATE, (uint8_t)((rate & ~HAP_FIFO_RATE_MASK) | HAP_FIFO_RATE_T_LRA), true) &&
+	       hap_read(HAP_DRIVER, HAP_CFG_CAL_EN, &cal, 1) &&
+	       hap_put(HAP_DRIVER, HAP_CFG_CAL_EN, (uint8_t)((cal & ~HAP_CAL_RC_CLK_MASK) | HAP_CAL_RC_CLK_AUTO), true);
+}
+
+/* no fault, or one that clearing clears; otherwise the motor is given up on */
+static bool
+fault_free(const char *when)
+{
+	uint8_t fault = 0;
+
+	if (!hap_read(HAP_DRIVER, HAP_CFG_FAULT_STATUS, &fault, 1)) {
+		return false;
+	}
+	if (fault == 0 || clear_faults(&fault)) {
+		return true;
+	}
+	say("haptic: the fault register reads %#04x %s: giving up on the motor\n", fault, when);
+	broken = true;
+	return false;
+}
+
+/* what a stream was, for the first TOLD_EVENTS of them */
+static void
+tell(uint64_t lasted_us, uint64_t waited_us, bool cut)
+{
+	struct haptic_told told;
+
+	lck_spin_lock(&stream_lock);
+	told = stream.told;
+	memset(&stream.told, 0, sizeof(stream.told));
+	lck_spin_unlock(&stream_lock);
+	if (streams <= TOLD_EVENTS || cut) {
+		say("haptic: stream %u: %llu ms%s after %llu ms queued, %u bursts%s; iOS %u/32768 -> %u/127 (%u mV), ~%u Hz, "
+		    "%u held down, %u dropped; FIFO took %u of %u, emptied at %u Hz; %u underruns\n",
+		    streams, lasted_us / 1000, cut ? " CUT" : "", waited_us / 1000, told.bursts,
+		    run.writer_stopped ? " (iOS stopped writing)" : "", told.peak_in, told.peak_out, told.peak_out * fifo_vmax_mv / 127,
+		    told.voiced ? (told.crossings + told.bursts) * STREAM_RATE_HZ / (2 * told.voiced) : 0, told.limited,
+		    told.dropped, run.took, run.wrote, run.rate_hz, underruns);
+	}
+}
+
+/*
+ * The thread's part: a stream starts once STREAM_PREROLL_US of samples is queued (or the burst is
+ * over, or has waited that long), is fed as iOS writes, and stops when the FIFO has played out and
+ * iOS has nothing more; HAPTIC_MAX_MS of one stream and it is cut, input dropped for as long. iOS
+ * writes its actuator every STREAM_CYCLE_US while the device runs; STREAM_IDLE_US without a write
+ * and the burst is over (stream_end). An underrun is the FIFO found empty while the burst goes on.
+ */
 static void
 serve(void)
 {
-	enum { IDLE, TAP, LOOP, REST } state = IDLE;
-	uint64_t since = 0, rest_until = 0, last_look = 0, tap_onset = 0, followed = 0;
-	uint8_t driving = 0;
+	enum { QUIET, PLAYING, RESTING } state = QUIET;
+	uint64_t waiting_since = 0, waited = 0, started = 0, looked = 0;
+	bool dry = false, writer_stopped = false;
 	int major = cdevsw_add(-1, &haptic_cdevsw);
 
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "annibale-haptic") == NULL) {
@@ -718,126 +918,118 @@ serve(void)
 		extern void MiniAHSFirmwareReadyNotifierStart(void);
 		MiniAHSFirmwareReadyNotifierStart();
 	}
-	say("haptic: THE MOTOR PLAYS WHAT IOS PLAYS ON ITS ACTUATOR (/dev/annibale-haptic) from here on, until the run ends\n");
+	stream_init(&stream, fifo_vmax_mv);
+	say("haptic: THE MOTOR PLAYS WHAT IOS PLAYS ON ITS ACTUATOR (/dev/annibale-haptic) from here on, until the run ends: "
+	    "8 kHz PCM into the FIFO, full scale %u mV on the strength curve for %u ms of a burst, then held to %u mV\n",
+	    fifo_vmax_mv, TRANSIENT_US / 1000, VMAX_MV);
 	while (!broken) {
 		uint64_t now = now_us();
-		bool active = heard_us != 0 && now - heard_us < ACTIVE_US;
-		uint32_t peak = heard_peak;
-		uint8_t amp = amplitude_for(peak);
+		uint32_t queued, filled = 0;
+		bool burst, stop;
+
+		lck_spin_lock(&stream_lock);
+		if (stream.burst && now - wrote_us >= STREAM_IDLE_US) {
+			stream_end(&stream);
+			writer_stopped = true;
+		}
+		queued = stream_queued(&stream);
+		burst = stream.burst;
+		stop = stop_asked;
+		stop_asked = false;
+		lck_spin_unlock(&stream_lock);
 
 		switch (state) {
-		case IDLE:
-		case TAP:
-			if (active && onset_us != tap_onset && now - onset_us >= SETTLE_US) {
-				uint64_t began = onset_us;
-
-				if (state == TAP && playing) {
-					if (!hap_put(HAP_DRIVER, HAP_CFG_SPMI_PLAY, HAP_SRC_DIRECT, true)) {
-						break;
-					}
-					playing = false;
-					wait_ms(4);
-				}
-				(void)clear_faults(NULL);
-				if (!hap_put(HAP_PATTERN, HAP_PTN_DIRECT_PLAY, amp ? amp : 1, true) ||
-				    !hap_put(HAP_DRIVER, HAP_CFG_SPMI_PLAY, HAP_PLAY | HAP_BRAKE_EN | HAP_SRC_DIRECT, true)) {
+		case QUIET:
+			waiting_since = queued == 0 ? 0 : waiting_since != 0 ? waiting_since : now;
+			if (queued > 0 && (queued >= STREAM_SAMPLES(STREAM_PREROLL_US) || !burst ||
+			    now - waiting_since >= STREAM_PREROLL_US)) {
+				if (!fifo_start(!burst)) {
 					break;
 				}
-				playing = true;
-				driving = amp ? amp : 1;
-				state = TAP;
-				since = now;
-				tap_onset = began;
-				taps++;
-				if (taps + loops <= TOLD_EVENTS) {
-					say("haptic: tap %u: iOS's waveform peaks at %u of 32768: the motor driven directly at %#04x\n", taps,
-					    peak, driving);
-				}
-				break;
-			}
-			if (state == IDLE) {
-				break;
-			}
-			if (active && quiet_us < tap_onset && now - since > TAP_US) {
-				state = LOOP;
-				since = followed = now;
-				loops++;
-				heard_peak = 0;
-				if (taps + loops <= TOLD_EVENTS) {
-					say("haptic: vibration %u: iOS goes on playing (peak %u): the motor keeps being driven, %u ms at "
-					    "most\n", loops, peak, HAPTIC_MAX_MS);
-				}
-			} else if (!active && now - since > TAP_US) {
-				if (!hap_put(HAP_DRIVER, HAP_CFG_SPMI_PLAY, HAP_SRC_DIRECT, true)) {
-					break;
-				}
-				playing = false;
-				state = IDLE;
+				streams++;
+				state = PLAYING;
+				waited = now - waiting_since;
+				started = looked = now;
+				dry = false;
+				run.writer_stopped = writer_stopped;
+				writer_stopped = false;
+			} else if (queued == 0) {
+				writer_stopped = false;
 			}
 			break;
-		case LOOP:
-			if (active && now - followed >= FOLLOW_US) {
-				followed = now;
-				heard_peak = 0;
-				if (amp != 0 && (amp > driving + 8 || amp + 8 < driving)) {
-					if (!hap_put(HAP_PATTERN, HAP_PTN_DIRECT_PLAY, amp, true)) {
-						break;
-					}
-					driving = amp;
-				}
-			}
-			if (!active || now - since > HAPTIC_MAX_MS * 1000ull) {
-				bool cut = now - since > HAPTIC_MAX_MS * 1000ull;
+		case PLAYING: {
+			uint32_t wrote = 0;
 
+			if (stop) {
+				lck_spin_lock(&stream_lock);
+				stream_flush(&stream);
+				lck_spin_unlock(&stream_lock);
+			}
+			if (!stop && !fifo_feed(!burst, &filled, &wrote)) {
+				break;
+			}
+			if (filled > 0 && !run.dry && now > run.played_us + 2000) {
+				run.rate_hz = (uint32_t)((uint64_t)(run.fed - filled) * 1000000 / (now - run.played_us));
+			}
+			run.fed += wrote;
+			run.dry = run.dry || filled == 0;
+			run.writer_stopped = run.writer_stopped || writer_stopped;
+			writer_stopped = false;
+			if (filled == 0 && burst && !dry) {
+				underruns++;
+			}
+			dry = filled == 0;
+			if (stop || (filled == 0 && queued == 0 && !burst) || now - started > HAPTIC_MAX_MS * 1000ull) {
+				bool cut = !stop && now - started > HAPTIC_MAX_MS * 1000ull;
+
+				if (!fifo_stop() || !fault_free("after a stream")) {
+					break;
+				}
 				if (cut) {
 					capped++;
-					rest_until = now + HAPTIC_MAX_MS * 1000ull;
+					lck_spin_lock(&stream_lock);
+					stream_flush(&stream);
+					rest_until_us = now + HAPTIC_MAX_MS * 1000ull;
+					lck_spin_unlock(&stream_lock);
 				}
-				if (!hap_put(HAP_DRIVER, HAP_CFG_SPMI_PLAY, HAP_SRC_DIRECT, true)) {
-					break;
-				}
-				playing = false;
-				state = rest_until > now ? REST : IDLE;
-				if (taps + loops <= TOLD_EVENTS + 1) {
-					say("haptic: vibration %u: %s after %llu ms (last driven at %#04x)\n", loops,
-					    cut ? "CUT at the limit" : "iOS stopped, and so does the motor", (now - since) / 1000, driving);
-				}
-			}
-			break;
-		case REST:
-			if (now >= rest_until) {
-				state = IDLE;
+				tell(now - started, waited, cut);
+				state = cut ? RESTING : QUIET;
+			} else if (now - looked >= 250000) {
+				looked = now;
+				(void)fault_free("while playing");
 			}
 			break;
 		}
-		if (state != IDLE && state != REST && now - last_look > 1000000) {
-			uint8_t fault = 0;
-
-			last_look = now;
-			if (!hap_read(HAP_DRIVER, HAP_CFG_FAULT_STATUS, &fault, 1)) {
-				broken = false;
-			} else if (fault != 0 && !clear_faults(&fault)) {
-				static const uint8_t stop_play = HAP_SRC_DIRECT;
-				say("haptic: fault %#02x while playing: stopping current vibration and resetting\n", fault);
-				(void)spmi_write16(HAP_DRIVER, HAP_CFG_SPMI_PLAY, &stop_play, 1);
-				playing = false;
-				state = IDLE;
+		case RESTING:
+			if (now >= rest_until_us) {
+				state = QUIET;
 			}
+			break;
 		}
-		if (state == IDLE) {
-			assert_wait((event_t)&heard_us, THREAD_INTERRUPTIBLE);
-			uint64_t check_now = now_us();
-			if (broken || (heard_us != 0 && check_now - heard_us < ACTIVE_US)) {
-				clear_wait(current_thread(), THREAD_AWAKENED);
-			} else {
-				thread_block(THREAD_CONTINUE_NULL);
-			}
+		if (broken) {
+			break;
+		}
+		/* asleep until haptic_write() wakes it, and no longer than a pass while anything is under way */
+		if (state == QUIET && queued == 0 && !burst) {
+			assert_wait((event_t)&stream, THREAD_INTERRUPTIBLE);
 		} else {
-			wait_ms(4);
+			assert_wait_timeout((event_t)&stream, THREAD_INTERRUPTIBLE, state == RESTING ? 50 : 4, NSEC_PER_MSEC);
+		}
+		lck_spin_lock(&stream_lock);
+		stop = stop_asked || (state == QUIET && queued == 0 && !burst && stream.burst);
+		lck_spin_unlock(&stream_lock);
+		if (stop) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			thread_block(THREAD_CONTINUE_NULL);
 		}
 	}
-	say("haptic: the motor is given up on (%u taps and %u vibrations played, %u cut at %u ms)\n", taps, loops, capped,
-	    HAPTIC_MAX_MS);
+	if (playing) {
+		static const uint8_t stop_play = HAP_SRC_FIFO;
+		(void)spmi_write16(HAP_DRIVER, HAP_CFG_SPMI_PLAY, &stop_play, 1);
+		playing = false;
+	}
+	say("haptic: the motor is given up on (%u streams played, %u cut at %u ms)\n", streams, capped, HAPTIC_MAX_MS);
 }
 
 static void
@@ -851,7 +1043,7 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
 		goto done;
 	}
 	say("haptic: level %u: %s\n", level, level == 1 ? "a look, reading only" : level == 2 ? "the driver configured, nothing played" :
-	    level == 3 ? "one direct drive of 30 ms" : "the motor for iOS");
+	    level == 3 ? "one direct drive of 30 ms" : "the motor for iOS, its waveform streamed into the FIFO");
 	if (!find_peripherals()) {
 		goto done;
 	}
@@ -910,6 +1102,10 @@ annibale_haptic_init(void)
 	if (amplitude > 0xff) {
 		amplitude = 0x60;
 	}
+	/* the FIFO's full scale, between the device tree's vmax-mv and custom_vmax_mv, in VMAX's steps */
+	PE_parse_boot_argn("haptic_vmax_mv", &fifo_vmax_mv, sizeof(fifo_vmax_mv));
+	fifo_vmax_mv = fifo_vmax_mv < VMAX_MV ? VMAX_MV : fifo_vmax_mv > CUSTOM_VMAX_MV ? CUSTOM_VMAX_MV : fifo_vmax_mv;
+	fifo_vmax_mv -= fifo_vmax_mv % VMAX_STEP_MV;
 	if (kernel_thread_start(haptic_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
@@ -927,8 +1123,9 @@ annibale_haptic_quiesce(void)
 		(void)spmi_write16(HAP_DRIVER, HAP_CFG_EN_CTL, &module_off, 1);
 		(void)spmi_write16(HAP_BOOST, HAP_BOOST_EN_CTL, &boost_off, 1);
 		if (level == 4) {
-			say("haptic: at the run's end: %u taps and %u vibrations played (%u cut at %u ms), from %llu frames iOS wrote; "
-			    "the driver module and boost converter are disabled\n", taps, loops, capped, HAPTIC_MAX_MS, written_frames);
+			say("haptic: at the run's end: %u streams played (%u cut at %u ms, %u underruns), from %llu frames iOS wrote; "
+			    "the driver module and boost converter are disabled\n", streams, capped, HAPTIC_MAX_MS, underruns,
+			    written_frames);
 		}
 	}
 }

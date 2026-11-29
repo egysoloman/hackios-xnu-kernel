@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host ASan+UBSan tests for rear VCM power sequencing, soft-landing walk, and quiesce park."""
+"""Host ASan+UBSan tests for rear VCM power sequencing, set-up order, soft-landing walk, and quiesce park."""
 from pathlib import Path
 import re
 import shutil
@@ -25,6 +25,7 @@ def extract_function(source, name):
 
 
 HARNESS = r"""
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,7 +41,15 @@ HARNESS = r"""
 #define ANNIBALE_RPMH_MODE_NONE 0u
 #define ANNIBALE_RPMH_MODE_AUTO 3u
 #define ANNIBALE_RPMH_MODE_HPM  4u
-static inline void say(const char *fmt, ...) { (void)fmt; }
+static char said[2048];
+static void say(const char *fmt, ...)
+{
+    size_t used = strlen(said);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(said + used, sizeof(said) - used, fmt, ap);
+    va_end(ap);
+}
 
 typedef uintptr_t vm_offset_t;
 
@@ -68,6 +77,45 @@ static struct bus_write bus_writes[256];
 static unsigned bus_write_count;
 static uint32_t delay_calls, last_delay_us, spin_calls, last_spin_us;
 static uint32_t cci_q_words[4], cci_q_count;
+
+/*
+ * GT9764V register file (DW9768 model): 0x02 bit 0 standby, 0x03..0x04 the 10-bit DAC. The driver is
+ * bidirectional: out of standby the coil current is the DAC less 512, in standby none. The largest
+ * change of that current between two writes is what the lens feels as a jump.
+ */
+static uint8_t lens_regs[16];
+static int32_t lens_drive;
+static uint32_t lens_max_jump;
+static bool lens_read_fail;
+static unsigned cci_inits;
+
+static int32_t lens_now(void)
+{
+    return (lens_regs[2] & 1u) ? 0 : (int32_t)((((uint32_t)lens_regs[3] & 3u) << 8) | lens_regs[4]) - 512;
+}
+
+static void lens_power_on(uint8_t control, uint32_t dac)
+{
+    memset(lens_regs, 0, sizeof(lens_regs));
+    lens_regs[2] = control;
+    lens_regs[3] = (uint8_t)(dac >> 8);
+    lens_regs[4] = (uint8_t)dac;
+    lens_drive = lens_now();
+    lens_max_jump = 0u;
+}
+
+static void lens_written(uint8_t b0, uint8_t b1, uint8_t b2, uint32_t len)
+{
+    CHECK(b0 < sizeof(lens_regs) - 1u);
+    lens_regs[b0] = b1;
+    if (len == 3u) {
+        lens_regs[b0 + 1u] = b2;
+    }
+    int32_t now = lens_now();
+    uint32_t jump = (uint32_t)(now > lens_drive ? now - lens_drive : lens_drive - now);
+    lens_max_jump = jump > lens_max_jump ? jump : lens_max_jump;
+    lens_drive = now;
+}
 
 static uint32_t reg_rd(vm_offset_t base, uint32_t off)
 {
@@ -140,6 +188,28 @@ static bool wide_bus_write(uint8_t slave7, uint8_t b0, uint8_t b1, uint8_t b2, u
 {
     CHECK(bus_write_count < 256u);
     bus_writes[bus_write_count++] = (struct bus_write){ slave7, b0, b1, b2, len };
+    if (slave7 == OVX8000_LENS_SLAVE) {
+        lens_written(b0, b1, b2, len);
+    }
+    return true;
+}
+
+static bool cci0_m1_read_bytes(uint8_t slave7, uint16_t reg, uint32_t reg_bytes, uint8_t *out, uint32_t count)
+{
+    CHECK(slave7 == OVX8000_LENS_SLAVE && reg_bytes == 1u && count >= 1u && count <= 2u);
+    CHECK(reg + count <= sizeof(lens_regs));
+    if (lens_read_fail) {
+        cci_ready = false;
+        return false;
+    }
+    memcpy(out, lens_regs + reg, count);
+    return true;
+}
+
+static bool cci0_m1_init(void)
+{
+    cci_inits++;
+    cci_ready = true;
     return true;
 }
 
@@ -154,6 +224,11 @@ static void reset_state(void)
     reg_event_count = ldob8_on = ldob8_off = 0u;
     bus_write_count = delay_calls = last_delay_us = spin_calls = last_spin_us = 0u;
     cci_q_count = 0u;
+    cci_inits = 0u;
+    lens_read_fail = false;
+    said[0] = '\0';
+    /* As read on the device after ldob8 came on: output on, position 512 (no current). */
+    lens_power_on(0x00u, 512u);
     cam_vaf_powered = false;
     cam_native_lens_ready = false;
     cam_native_applied_focus = ANNIBALE_CAMERA_NO_FOCUS;
@@ -221,46 +296,54 @@ int main(void)
     CHECK(cam_native_sensor_power(true));
     CHECK(ldob8_on == 1u && ldob8_off == 0u && cam_vaf_powered);
 
-    /* 3. Lens up initializes GT9764V, syncs DAC=0, and walks in <=32-code steps to 275. */
+    /*
+     * 3. Lens up keeps the module's set-up order without touching the position, then walks from
+     * where the chip holds the lens (512, no current) in <=32-code steps to 275: no jump on the coil.
+     */
+    said[0] = '\0';
     cam_native_lens_up();
     CHECK(cam_native_lens_ready && cam_native_applied_focus == 275u);
-    CHECK(bus_write_count >= 5u);
+    CHECK(lens_max_jump <= 32u && lens_drive == 275 - 512);
+    CHECK(bus_write_count == 12u);
     CHECK(bus_writes[0].b0 == 0x02u && bus_writes[0].b1 == 0x02u);
     CHECK(bus_writes[1].b0 == 0x06u && bus_writes[1].b1 == 0x40u);
     CHECK(bus_writes[2].b0 == 0x07u && bus_writes[2].b1 == 0x07u);
     CHECK(bus_writes[3].b0 == 0x0bu && bus_writes[3].b1 == 0x03u);
-    CHECK(bus_writes[4].b0 == 0x03u && bus_writes[4].b1 == 0x00u && bus_writes[4].b2 == 0x00u);
-    uint32_t prev = 0u;
-    for (unsigned i = 5u; i < bus_write_count; i++) {
+    uint32_t prev = 512u;
+    for (unsigned i = 4u; i < bus_write_count; i++) {
         CHECK(bus_writes[i].slave == OVX8000_LENS_SLAVE && bus_writes[i].b0 == 0x03u);
         uint32_t pos = ((uint32_t)bus_writes[i].b1 << 8) | bus_writes[i].b2;
-        CHECK(pos > prev && (pos - prev) <= 32u);
+        CHECK(pos < prev && (prev - pos) <= 32u);
         prev = pos;
     }
     CHECK(prev == 275u);
+    CHECK(strcmp(said, "lens: found control 0 position 0x200; set up control 0x2 position 0x200 mode 0x40 timing 0x7\n"
+                       "lens: 512 -> 275 in 8 steps\n") == 0);
 
     /* 4. Focus set clamps at calibrated upper bound 700, and reset restores 275. */
     CHECK(cam_native_focus_set(&back_prof, 900u));
     CHECK(cam_native_focus == 700u);
     cam_native_apply_focus(false);
-    CHECK(cam_native_applied_focus == 700u);
+    CHECK(cam_native_applied_focus == 700u && lens_max_jump <= 32u);
 
-    /* 5. Lens down walks smoothly with <=16-code soft-landing below 64, then writes 0x02=0x01 + 200us. */
+    /* 5. Lens down walks back to 512 (no current), then standby 0x02=0x01 + 200us changes nothing. */
     bus_write_count = 0u;
+    said[0] = '\0';
     cam_native_lens_down();
     CHECK(!cam_native_lens_ready && cam_native_applied_focus == ANNIBALE_CAMERA_NO_FOCUS);
-    CHECK(bus_write_count >= 2u);
+    CHECK(bus_write_count == 7u);
     prev = 700u;
     for (unsigned i = 0u; i + 1u < bus_write_count; i++) {
         CHECK(bus_writes[i].b0 == 0x03u);
         uint32_t pos = ((uint32_t)bus_writes[i].b1 << 8) | bus_writes[i].b2;
-        uint32_t max_step = prev <= 64u ? 16u : 32u;
-        CHECK(pos < prev && (prev - pos) <= max_step);
+        CHECK(pos < prev && (prev - pos) <= 32u);
         prev = pos;
     }
-    CHECK(prev == 0u);
+    CHECK(prev == 512u);
     CHECK(bus_writes[bus_write_count - 1u].b0 == 0x02u && bus_writes[bus_write_count - 1u].b1 == 0x01u);
     CHECK(last_delay_us == 200u);
+    CHECK(lens_max_jump <= 32u && lens_drive == 0);
+    CHECK(strcmp(said, "lens: 700 -> 512 in 6 steps\n") == 0);
     CHECK(cam_native_sensor_power(false));
     CHECK(ldob8_on == 1u && ldob8_off == 1u && !cam_vaf_powered);
     cam_vote_rpmh_supplies(false);
@@ -270,24 +353,42 @@ int main(void)
     cam_native_exposure_reset();
     CHECK(cam_native_focus == 275u);
 
-    /* 6. Lockless return_quiesce lens park walks to 0 and writes standby 0x02=0x01 via spin delays. */
+    /*
+     * 6. A lens found elsewhere (its supply stayed on) is walked from there; an unreadable one is
+     * taken to be where the chip comes up. Neither jumps.
+     */
+    reset_state();
+    cam_profile = &back_prof;
+    lens_power_on(0x02u, 300u);
+    cam_native_lens_up();
+    CHECK(cam_native_lens_ready && cam_native_applied_focus == 275u && lens_max_jump <= 32u);
+    CHECK(bus_write_count == 5u);
+    reset_state();
+    cam_profile = &back_prof;
+    lens_read_fail = true;
+    cam_native_lens_up();
+    CHECK(cam_native_lens_ready && cam_native_applied_focus == 275u && lens_max_jump <= 32u);
+    CHECK(cci_inits == 6u && cci_ready);
+    CHECK(strstr(said, "lens: found control 0xffffffff position 0xffffffff;") == said);
+    CHECK(strstr(said, "lens: 512 -> 275 in 8 steps\n") != NULL);
+
+    /* 7. Lockless return_quiesce lens park walks to 512 and writes standby 0x02=0x01 via spin delays. */
     reset_state();
     cam_profile = &back_prof;
     cam_native_lens_ready = true;
     cam_native_applied_focus = 96u;
     cam_return_lens_park();
     CHECK(!cam_native_lens_ready && cam_native_applied_focus == ANNIBALE_CAMERA_NO_FOCUS);
-    CHECK(delay_calls == 0u && spin_calls >= 6u && last_spin_us == 200u);
-    CHECK(bus_write_count == 6u);
-    const uint32_t expected_park[5] = { 64u, 48u, 32u, 16u, 0u };
-    for (unsigned i = 0u; i < 5u; i++) {
+    CHECK(delay_calls == 0u && spin_calls == 14u && last_spin_us == 200u);
+    CHECK(bus_write_count == 14u);
+    for (unsigned i = 0u; i < 13u; i++) {
         CHECK(bus_writes[i].slave == OVX8000_LENS_SLAVE && bus_writes[i].b0 == 0x03u);
         uint32_t pos = ((uint32_t)bus_writes[i].b1 << 8) | bus_writes[i].b2;
-        CHECK(pos == expected_park[i]);
+        CHECK(pos == 96u + 32u * (i + 1u));
     }
-    CHECK(bus_writes[5].b0 == 0x02u && bus_writes[5].b1 == 0x01u);
+    CHECK(bus_writes[13].b0 == 0x02u && bus_writes[13].b1 == 0x01u);
 
-    printf("all 6 VCM power/walk/clamp/reset/quiesce scenarios passed\n");
+    printf("all 7 VCM power/bidirectional set-up/walk/clamp/reset/quiesce scenarios passed\n");
     return 0;
 }
 """
@@ -324,6 +425,7 @@ def main():
         extract_function(clock, "cam_native_lens_next_step"),
         extract_function(clock, "cam_native_lens_walk"),
         extract_function(clock, "cam_native_apply_focus"),
+        extract_function(clock, "cam_native_lens_read"),
         extract_function(clock, "cam_native_lens_up"),
         extract_function(clock, "cam_native_lens_down"),
         extract_function(cam, "cam_return_cci0_write"),

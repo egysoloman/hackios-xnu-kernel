@@ -558,10 +558,12 @@ cci0_m1_read16(uint8_t slave7, uint16_t reg, uint16_t *out_val)
 	return ok;
 }
 
+/* `count` bytes from `reg`, an address of `reg_bytes` (1 or 2) bytes sent most significant first. */
 static bool
-cci0_m1_read_bytes(uint8_t slave7, uint16_t reg, uint8_t *out, uint32_t count)
+cci0_m1_read_bytes(uint8_t slave7, uint16_t reg, uint32_t reg_bytes, uint8_t *out, uint32_t count)
 {
-	if (!cci_ready || cci0_base == 0 || out == NULL || count == 0 || count > 15u) {
+	if (!cci_ready || cci0_base == 0 || out == NULL || count == 0 || count > 15u ||
+	    reg_bytes < 1u || reg_bytes > 2u) {
 		return false;
 	}
 	reg_wr(cci0_base, CCI_IRQ_CLEAR_0, 0xffffffffu);
@@ -581,8 +583,9 @@ cci0_m1_read_bytes(uint8_t slave7, uint16_t reg, uint8_t *out, uint32_t count)
 	}
 
 	uint32_t set_param = 0x01u | ((uint32_t)(slave7 & 0x7fu) << 4) | (1u << 16);
-	uint32_t wr_addr = 0x09u | (2u << 4) | (((uint32_t)(reg >> 8) & 0xffu) << 8) |
-	    (((uint32_t)reg & 0xffu) << 16);
+	uint32_t wr_addr = 0x09u | (reg_bytes << 4) | (reg_bytes == 2u ?
+	    ((((uint32_t)reg >> 8) & 0xffu) << 8) | (((uint32_t)reg & 0xffu) << 16) :
+	    (((uint32_t)reg & 0xffu) << 8));
 	uint32_t rd_cmd = 0x0au | (count << 4);
 	uint32_t rep_cmd = 0x108u;
 

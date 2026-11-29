@@ -477,18 +477,25 @@ cam_native_apply_exposure_regs(bool force)
  * set up with 0x02=0x02, 0x06=0x40, 0x07=0x07, 0x0b=0x03; the position is a 16-bit write at 0x03
  * (0 the furthest to 1023); before its supply goes off it gets 0x02=0x01 and 200 us. A lens that
  * does not answer leaves the frames without a focus position; the camera works on.
+ * 0x02 is the output control of the DW9768 register model the GT9764 family shares (bit 0 standby,
+ * bit 1 ringing control). The chip's registers live on the lens supply (ldob8), so they start
+ * afresh each time it comes on.
  */
 #define OVX8000_LENS_SLAVE      0x0cu
 /*
+ * The GT9764 drives the coil both ways (Giantec's selector guide: bidirectional, 100/130 mA). 512
+ * is no current: the chip comes up there with its output on, and the lens rests there on its
+ * springs. Lower positions pull towards infinity, 0 with full current into the far stop. The
+ * set-up leaves the position alone, the lens is walked from where the chip holds it, and it is
+ * walked back to 512 before the output goes to standby.
+ */
+#define OVX8000_LENS_REST       512u
+/*
  * A move longer than OVX8000_LENS_STEP positions goes in steps that far apart in time: the lens
- * was heard to knock when it was sent in one write from where it rests to the middle as the
- * camera started, back to rest as it stopped, and across half its travel at the start of a
- * search. Position 0 is where it rests without current; it is walked there before its supply
- * goes off.
+ * was heard to knock when it was sent in one write from one end of its use to the other, and when
+ * the full current of position 0 went on in one write as the camera started.
  */
 #define OVX8000_LENS_STEP       32u
-#define OVX8000_LENS_SOFT_ZONE  64u
-#define OVX8000_LENS_SOFT_STEP  16u
 #define OVX8000_LENS_STEP_US    10800u  /* GT9764V AAC3: 9.8 ms with 0x06=0x40, 0x07=7, plus 1 ms settling margin. */
 
 static bool cam_native_lens_ready;
@@ -496,19 +503,18 @@ static bool cam_native_lens_ready;
 static uint32_t
 cam_native_lens_next_step(uint32_t from, uint32_t to)
 {
-	uint32_t step = (from > to && from <= OVX8000_LENS_SOFT_ZONE) ?
-	    OVX8000_LENS_SOFT_STEP : OVX8000_LENS_STEP;
-
 	if (from < to) {
-		return MIN(from + step, to);
+		return MIN(from + OVX8000_LENS_STEP, to);
 	}
-	return (from - to > step) ? (from - step) : to;
+	return (from - to > OVX8000_LENS_STEP) ? (from - OVX8000_LENS_STEP) : to;
 }
 
-/* The lens from `from` to `to`, with finer steps when descending into the rest stop; false on I2C error. */
+/* The lens from `from` to `to`; false on I2C error. */
 static bool
 cam_native_lens_walk(uint32_t from, uint32_t to)
 {
+	uint32_t first = from, steps = 0;
+
 	while (from != to) {
 		uint32_t next = cam_native_lens_next_step(from, to);
 
@@ -516,10 +522,14 @@ cam_native_lens_walk(uint32_t from, uint32_t to)
 			return false;
 		}
 		cam_native_focus_steps++;
+		steps++;
 		from = next;
 		if (from != to) {
 			delay_for_interval(OVX8000_LENS_STEP_US, NSEC_PER_USEC);
 		}
+	}
+	if (steps > 1u) {
+		say("lens: %u -> %u in %u steps\n", first, to, steps);
 	}
 	return true;
 }
@@ -530,14 +540,32 @@ cam_native_apply_focus(bool force)
 	if (!cam_native_lens_ready || (!force && cam_native_focus == cam_native_applied_focus)) {
 		return;
 	}
-	if (!cam_native_lens_walk(cam_native_applied_focus == ANNIBALE_CAMERA_NO_FOCUS ? 0 : cam_native_applied_focus,
-	    cam_native_focus)) {
+	if (!cam_native_lens_walk(cam_native_applied_focus == ANNIBALE_CAMERA_NO_FOCUS ?
+	    OVX8000_LENS_REST : cam_native_applied_focus, cam_native_focus)) {
 		say("lens position %u failed\n", cam_native_focus);
 		cam_native_lens_ready = false;
 		cam_native_applied_focus = ANNIBALE_CAMERA_NO_FOCUS;
 		return;
 	}
 	cam_native_applied_focus = cam_native_focus;
+}
+
+/* A GT9764V register of `count` (1 or 2) bytes, most significant first; UINT32_MAX when unread. */
+static uint32_t
+cam_native_lens_read(uint8_t reg, uint32_t count)
+{
+	uint8_t raw[2] = { 0, 0 };
+
+	if (wide_bus_mode != 1u) {
+		return UINT32_MAX;
+	}
+	if (!cci0_m1_read_bytes(OVX8000_LENS_SLAVE, reg, 1u, raw, count)) {
+		if (!cci_ready) {
+			(void)cci0_m1_init();
+		}
+		return UINT32_MAX;
+	}
+	return count == 2u ? ((uint32_t)raw[0] << 8) | raw[1] : raw[0];
 }
 
 static void
@@ -548,19 +576,23 @@ cam_native_lens_up(void)
 	if (!cam_native_is_ovx8000_m24(cam_profile)) {
 		return;
 	}
+	uint32_t found_control = cam_native_lens_read(0x02u, 1u);
+	uint32_t found_position = cam_native_lens_read(0x03u, 2u);
 	cam_native_lens_ready = true;
 	for (size_t i = 0; cam_native_lens_ready && i < sizeof(setup) / sizeof(setup[0]); i++) {
 		cam_native_lens_ready = wide_bus_write(OVX8000_LENS_SLAVE, setup[i][0], setup[i][1], 0, 2u);
 	}
-	if (cam_native_lens_ready) {
-		cam_native_lens_ready = wide_bus_write(OVX8000_LENS_SLAVE, 0x03u, 0u, 0u, 3u);
-		if (cam_native_lens_ready) {
-			cam_native_applied_focus = 0u;
-		}
-	}
 	if (!cam_native_lens_ready) {
 		say("lens set-up failed\n");
+		return;
 	}
+	cam_native_applied_focus = found_position == UINT32_MAX ? OVX8000_LENS_REST : (found_position & 0x3ffu);
+	uint32_t control = cam_native_lens_read(0x02u, 1u);
+	uint32_t position = cam_native_lens_read(0x03u, 2u);
+	uint32_t mode = cam_native_lens_read(0x06u, 1u);
+	uint32_t timing = cam_native_lens_read(0x07u, 1u);
+	say("lens: found control %#x position %#x; set up control %#x position %#x mode %#x timing %#x\n",
+	    found_control, found_position, control, position, mode, timing);
 	cam_native_apply_focus(true);
 }
 
@@ -568,7 +600,7 @@ static void
 cam_native_lens_down(void)
 {
 	if (cam_native_lens_ready && cam_native_applied_focus != ANNIBALE_CAMERA_NO_FOCUS &&
-	    cam_native_lens_walk(cam_native_applied_focus, 0)) {
+	    cam_native_lens_walk(cam_native_applied_focus, OVX8000_LENS_REST)) {
 		delay_for_interval(OVX8000_LENS_STEP_US, NSEC_PER_USEC);
 	}
 	if (cam_native_lens_ready && wide_bus_write(OVX8000_LENS_SLAVE, 0x02u, 0x01u, 0, 2u)) {

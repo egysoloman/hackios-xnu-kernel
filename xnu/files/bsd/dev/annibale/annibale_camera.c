@@ -905,8 +905,8 @@ cam_return_lens_park(void)
 	if (wide_bus_mode == 1u && cci_ready && cci0_base != 0) {
 		uint32_t pos = cam_native_applied_focus;
 		bool walked = true;
-		while (pos != ANNIBALE_CAMERA_NO_FOCUS && pos > 0u) {
-			pos = cam_native_lens_next_step(pos, 0u);
+		while (pos != ANNIBALE_CAMERA_NO_FOCUS && pos != OVX8000_LENS_REST) {
+			pos = cam_native_lens_next_step(pos, OVX8000_LENS_REST);
 			if (!cam_return_cci0_write(OVX8000_LENS_SLAVE, 0x03u,
 			    (uint8_t)(pos >> 8), (uint8_t)pos, 3u)) {
 				walked = false;

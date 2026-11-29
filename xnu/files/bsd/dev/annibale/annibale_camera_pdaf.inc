@@ -264,7 +264,7 @@ cam_native_eeprom_load(void)
 			chunk = 15u;
 		}
 		bool read_ok = wide_bus_mode == 1u ?
-		    cci0_m1_read_bytes(CAM_EEPROM_SLAVE7, (uint16_t)off, cam_eeprom_cache + off, chunk) :
+		    cci0_m1_read_bytes(CAM_EEPROM_SLAVE7, (uint16_t)off, 2u, cam_eeprom_cache + off, chunk) :
 		    (wide_bus_mode == 2u &&
 		    od_i2c_read_bytes(GPIO_CCI0_M1_SDA, GPIO_CCI0_M1_SCL, CAM_EEPROM_SLAVE7,
 		    (uint16_t)off, cam_eeprom_cache + off, chunk));

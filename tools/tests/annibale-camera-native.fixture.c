@@ -198,9 +198,9 @@ static bool cci0_m1_init(void)
     return true;
 }
 
-static bool cci0_m1_read_bytes(uint8_t slave, uint16_t reg, uint8_t *out, uint32_t count)
+static bool cci0_m1_read_bytes(uint8_t slave, uint16_t reg, uint32_t reg_bytes, uint8_t *out, uint32_t count)
 {
-    CHECK(slave == 0x51 && count > 0 && count <= 15u);
+    CHECK(slave == 0x51 && reg_bytes == 2u && count > 0 && count <= 15u);
     if (fail_eeprom_read || (uint32_t)reg + count > sizeof(fake_eeprom)) {
         cci_ready = false;
         return false;
@@ -212,7 +212,7 @@ static bool cci0_m1_read_bytes(uint8_t slave, uint16_t reg, uint8_t *out, uint32
 static bool od_i2c_read_bytes(uint32_t sda __unused, uint32_t scl __unused, uint8_t slave, uint16_t reg,
     uint8_t *out, uint32_t count)
 {
-    return cci0_m1_read_bytes(slave, reg, out, count);
+    return cci0_m1_read_bytes(slave, reg, 2u, out, count);
 }
 
 static void cam_native_lens_up(void) { }
