@@ -94,6 +94,9 @@ static inline void ui_stage(const char *word) { (void)word; }
 static inline void ui_progress(uint64_t done, uint64_t total) { (void)done; (void)total; }
 /* "oem sh": tools/test-loader-shell.py */
 static const char *menu_enter_fastboot(void) { assert(0); return "unexpected recovery"; }
+/* the boot menu's takeover rule: tools/tests/test-loader-residency.py */
+static int boot_menu_active;
+static void menu_host_command(const char *cmd) { (void)cmd; }
 static void oem_shell(const char *text) { (void)text; }
 static void screenshot_info(const struct kernel_live *live, uint64_t fb_base,
     uint32_t def_w, uint32_t def_h, uint32_t def_stride,

@@ -17,7 +17,7 @@ struct kernel_live { unsigned stop; };
 static struct kernel_live live = { 17 };
 static const struct kernel_live *running_live;
 static int kernel_resources_held, firmware_fault, held_irq_masked;
-static int usb_menu_interrupted, boot_fallback_active;
+static int usb_menu_interrupted, boot_fallback_active, boot_menu_active;
 static uint64_t host_last_cmd;
 static char last_result[64];
 static char displayed[64];
@@ -43,10 +43,12 @@ int main(void)
         firmware_fault = (state >> 2) & 1;
         held_irq_masked = (state >> 3) & 1;
         usb_menu_interrupted = 0;
+        boot_menu_active = 1;
         strcpy(last_result, state ? "returned-held 41 0" : "idle");
         const char *error = menu_enter_fastboot();
         assert((error == NULL) == (state == 0));
         assert(usb_menu_interrupted == (state == 0));
+        assert(boot_menu_active == (state != 0));   /* a granted recovery ends the boot menu */
         assert(running_live == (state & 1 ? &live : NULL));
         assert(kernel_resources_held == ((state >> 1) & 1));
         assert(firmware_fault == ((state >> 2) & 1));

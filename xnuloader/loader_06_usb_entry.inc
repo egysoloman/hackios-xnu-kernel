@@ -94,41 +94,7 @@ usb_start(void)
 
 #include "loader_06a_screen_ui.inc"
 
-/* Qualcomm UFSDxe exposes Boot LUN independently of the GPT slot metadata. */
-typedef struct qcom_ufs_boot_lun {
-	uint64_t revision;
-	void *get_device_info;
-	efi_status (EFIAPI *get)(struct qcom_ufs_boot_lun *, uint32_t *lun);
-	efi_status (EFIAPI *set)(struct qcom_ufs_boot_lun *, uint32_t lun);
-} qcom_ufs_boot_lun;
-
-static const char *
-slot_set_active_other(void)
-{
-	if (!android_slot) return NULL;
-	if (PLAT != &platform_annibale)
-		return slot_apply_active(android_slot) ? NULL : "Android slot GPT update failed";
-
-	static const efi_guid guid = { 0x85c1f7d2, 0xbce6, 0x4f31,
-		{ 0x8f, 0x4d, 0xd3, 0x7e, 0x03, 0xd0, 0x5e, 0xaa } };
-	qcom_ufs_boot_lun *ufs = NULL;
-	if (EFI_ERROR(BS->locate_protocol(&guid, NULL, (void **)&ufs)) ||
-	    !ufs || ufs->revision <= 0x10002 || !ufs->get || !ufs->set)
-		return "UFS Boot LUN protocol unavailable";
-
-	uint32_t lun = 0;
-	uint32_t target = android_slot == 'a' ? 1 : 2;
-	if (EFI_ERROR(ufs->get(ufs, &lun))) return "UFS Boot LUN read failed";
-	if (!slot_apply_active(android_slot)) return "Android slot GPT update failed";
-	if (lun != target) {
-		if (EFI_ERROR(ufs->set(ufs, target))) return "UFS Boot LUN update failed";
-		lun = 0;
-		if (EFI_ERROR(ufs->get(ufs, &lun)) || lun != target)
-			return "UFS Boot LUN verification failed";
-	}
-	print("slot: Android Boot LUN %d verified\n", (uint64_t)lun);
-	return NULL;
-}
+#include "loader_06b_android_slot.inc"
 
 /*
  * Pump controller events until a transfer on `endpoint` finishes.
@@ -522,10 +488,23 @@ fb_reply_data(uint64_t len)
 #ifndef LOADER_BUILD_ID
 #define LOADER_BUILD_ID "unknown"   /* no build-time id was given: the answer says so */
 #endif
+/* LOADER_VERSION: what the boot menu and "getvar version-bootloader" show, from build.sh: a release
+ * tag (v0.2.5), or the 12-hex commit of xnuloader/ plus "-dirty" when the sources differ from it.
+ * The prefix lets tools/release/build-release.py read the value back out of the built image. */
+#ifndef LOADER_VERSION
+#define LOADER_VERSION "unknown"    /* a compile without build.sh */
+#endif
+static const char loader_version_tag[] = "XNULOADER-VERSION:" LOADER_VERSION;
 
-/* the three identity variables of "fastboot getvar", answered through fb_reply: 1 when this
- * var was one of them; the reply packer fits 63 characters with the code, so a 40-hex
- * identifier sits well inside the limit */
+static const char *
+loader_version(void)
+{
+	return loader_version_tag + sizeof("XNULOADER-VERSION:") - 1;
+}
+
+/* the identity variables of "fastboot getvar", answered through fb_reply: 1 when this var was
+ * one of them; the reply packer fits 63 characters with the code, so a 40-hex identifier and a
+ * 31-character version sit well inside the limit. "version" stays the protocol answer 0.5. */
 static int
 fb_getvar_identity(const char *var)
 {
@@ -535,6 +514,8 @@ fb_getvar_identity(const char *var)
 		fb_reply("OKAY", "0.5");
 	} else if (str_eq(var, "build-id")) {
 		fb_reply("OKAY", LOADER_BUILD_ID);
+	} else if (str_eq(var, "version-bootloader")) {
+		fb_reply("OKAY", loader_version());
 	} else {
 		return 0;
 	}
@@ -647,6 +628,17 @@ inbox_download(const char *size)
 	fb_reply("OKAY", "");
 }
 
+/* A host command while the boot menu counts down: queries, the log, upload and the screen leave
+ * the countdown and the panel alone; a command a running kernel refuses (lc_blocked_cmd: download,
+ * oem ramdisk, oem run, flash, ...) ends the menu first, so it cannot boot what the host replaces. */
+static void
+menu_host_command(const char *cmd)
+{
+	if (boot_menu_active && lc_blocked_cmd(cmd)) {
+		(void)menu_enter_fastboot();
+	}
+}
+
 /*
  * One command from the host. While a kernel runs on another core (running_live) only what does
  * not disturb it: questions, the screen, the log so far, "oem stop" and "oem sh". While memory and devices
@@ -661,6 +653,7 @@ fb_command(char *cmd)
 	int live = running_live != NULL;
 
 	host_last_cmd = READ_SYSREG(CNTVCT_EL0);
+	menu_host_command(cmd);
 	{
 		if (live && download_to_inbox && starts_with(cmd, "download:")) {
 			inbox_download(cmd + 9);
@@ -691,11 +684,13 @@ fb_command(char *cmd)
 			oem_shell(cmd + 7);
 		} else if (starts_with(cmd, "getvar:")) {
 			const char *var = cmd + 7;
-			if (fb_getvar_identity(var)) {   /* product, version and build-id answer from one block */
+			if (fb_getvar_identity(var)) {   /* product, version, build-id, version-bootloader: one block */
 			} else if (str_eq(var, "max-download-size")) {
 				fb_reply("OKAY", (download_to_ramdisk || ramdisk_pending()) ? "0xffffffff" : "0x03700000");
 			} else if (str_eq(var, "result")) {
 				fb_reply("OKAY", last_result);
+			} else if (str_eq(var, "boot-menu")) {   /* "active": result says idle, yet the menu boots on its own */
+				fb_reply("OKAY", boot_menu_active ? "active" : "off");
 			} else if (str_eq(var, "watchdog")) {
 				fb_reply("OKAY", wdt_armed ? "armed" : "off");
 			} else if (str_eq(var, "slot-retry-count:a") || str_eq(var, "slot-retry-count:b")) {
@@ -1106,6 +1101,7 @@ efi_main(efi_handle image, efi_system_table *st)
 	IMAGE = image;
 	BS->set_watchdog_timer(0, 0, 0, NULL);
 	print("== XNULOADER v3 ==\n");
+	print("loader version %s, build-id %s\n", loader_version(), LOADER_BUILD_ID);
 	print("CurrentEL=%x MIDR=%x MMFR0=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2, READ_SYSREG(MIDR_EL1),
 	    READ_SYSREG(ID_AA64MMFR0_EL1), READ_SYSREG(CNTFRQ_EL0), (uint64_t)(uintptr_t)&__ImageBase);
 
@@ -1147,6 +1143,7 @@ efi_main(efi_handle image, efi_system_table *st)
 	screen_quiet = 1;
 
 	int have_payload = parse_payload(&pi, 0);
+	menu_kernel_version(pi.kernel, pi.kernel_size);   /* for the menu footer: unknown without a kernel */
 	block_start();
 	inspect_storage();
 	slot_detect();

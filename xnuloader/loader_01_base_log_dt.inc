@@ -847,12 +847,13 @@ struct identity_table { const struct identity_prop *props; uint32_t count; const
 static const struct identity {
 	const char *name, *platform;
 	uint32_t chip_id, board_id;
-	struct identity_table root, product, haptics, camera, buttons;
+	struct identity_table root, product, haptics, camera, buttons, audio;
 } identities[] = {
 	{ "d22", "t8015", 0x8015, 0x06, IDENTITY_TABLE(identity_root), IDENTITY_TABLE(identity_product),
-	  IDENTITY_TABLE(identity_haptics), IDENTITY_TABLE(identity_camera), { NULL, 0, NULL } },
+	  IDENTITY_TABLE(identity_haptics), IDENTITY_TABLE(identity_camera), { NULL, 0, NULL }, { NULL, 0, NULL } },
 	{ "v57", "t8150", 0x8150, 0x08, IDENTITY_TABLE(v57_identity_root), IDENTITY_TABLE(v57_identity_product),
-	  IDENTITY_TABLE(v57_identity_haptics), IDENTITY_TABLE(v57_identity_camera), IDENTITY_TABLE(v57_identity_buttons) },
+	  IDENTITY_TABLE(v57_identity_haptics), IDENTITY_TABLE(v57_identity_camera), IDENTITY_TABLE(v57_identity_buttons),
+	  IDENTITY_TABLE(v57_identity_audio) },
 };
 
 static void

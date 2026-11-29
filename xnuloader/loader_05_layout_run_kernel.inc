@@ -845,6 +845,21 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_identity(&w, &id->haptics);
 	dt_end(&w);
 	/*
+	 * and of its audio the acoustic id alone (MobileGestalt's AcousticID), as the firmware's device
+	 * tree has it: the number of the phone's tunings in the system image (/Library/Audio/Tunings/
+	 * AID<n>), which iOS's audio stack chooses its virtual audio devices by. An identity without it
+	 * (d22) gets no audio node.
+	 */
+	if (id->audio.count) {
+		const unsigned char *a = id->audio.data + id->audio.props[0].offset;
+
+		dt_begin(&w, "audio");
+		dt_identity(&w, &id->audio);
+		dt_end(&w);
+		print("product/audio: %s %d\n", id->audio.props[0].name,
+		    (uint64_t)(a[0] | a[1] << 8 | a[2] << 16 | (uint32_t)a[3] << 24));
+	}
+	/*
 	 * and of its camera what is here: with torch=N the flash (MobileGestalt's camera-flash; without
 	 * it Control Center has no flashlight); with cam=5 the node itself, for a camera there is (with it
 	 * MobileGestalt's video-camera). The rest of the iPhone's camera is not here, nor said to be.

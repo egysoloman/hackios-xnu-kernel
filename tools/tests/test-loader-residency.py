@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Execute Fastboot selection, menu recovery, fallback and watchdog with a controlled clock."""
+"""Execute Fastboot selection, menu recovery, fallback and watchdog with a controlled clock.
+
+The boot menu cases also feed host commands through the menu's own USB poll: queries leave the
+countdown running and the panel to the menu (ui_on stays false), a command a running kernel
+refuses ends the menu in Fastboot, and a host "oem run" from inside the menu never lets the
+countdown boot afterwards."""
 import argparse
 import json
 from pathlib import Path
@@ -10,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 UI = 'xnuloader/loader_06a_screen_ui.inc'
 USB = 'xnuloader/loader_06_usb_entry.inc'
 WDT = 'xnuloader/loader_04_fault_payload_nvram.inc'
+BASE = 'xnuloader/loader_01_base_log_dt.inc'
 
 
 def function(text, name):
@@ -29,7 +35,13 @@ static struct kernel_live live;
 static const struct kernel_live *running_live;
 static int kernel_resources_held, firmware_fault, held_irq_masked;
 static int usb_menu_interrupted, boot_fallback_active, usb_out_lost, usb_in_lost;
-static int usb_connected = 1, wdt_armed = 1, usb_run_requested;
+static int usb_connected = 1, wdt_armed = 1, usb_run_requested, boot_menu_active;
+static uint64_t kernel_return_intent;
+#define LOADER_INTENT_POWEROFF 1
+#define LOADER_INTENT_RESTART 2
+#define PSCI_SYSTEM_OFF 0x84000008u
+static int64_t psci_call(uint64_t f, uint64_t a, uint64_t b, uint64_t c)
+{ (void)f; (void)a; (void)b; (void)c; return -1; }
 static uint64_t host_last_cmd, ticks = 1000, frequency = 100;
 static unsigned pets, resets, kernels, command_loops, poll_calls;
 static char last_result[64] = "idle", displayed[64];
@@ -58,7 +70,16 @@ struct spmi_btn_ctx { int pon_ch, pin_ch; struct spmi_btn pwr, vol_up, vol_down;
 static int loader_slot = 'a', android_slot = 'b', interrupt_draw, interrupt_poll, entry_active;
 static jmp_buf entry_return;
 static const char *menu_enter_fastboot(void);
-static void print(const char *format, const char *status) { (void)format; (void)status; }
+static void print(const char *format, ...) { (void)format; }
+static void menu_host_command(const char *cmd);
+static int ui_on(void);
+/* host commands the menu's USB poll delivers: query names are cycled on every poll from
+ * host_queries_from on; host_takeover arrives at poll host_takeover_at, and with host_run the
+ * command is "oem run", whose fb_command branch clears usb_menu_interrupted and runs a kernel */
+static const char *const host_queries[] = { "getvar:result", "oem log", "upload", "oem screenshot",
+    "getvar:boot-menu", "oem stage 8c0000000 1000", "getvar:version-bootloader" };
+static unsigned host_queries_from, host_takeover_at, host_run, painted, menu_polls;
+static const char *host_takeover;
 static void ui_stage(const char *stage) { (void)stage; }
 static void ui_draw_fault_banner(const char *status, const char *log, uint64_t length)
 { (void)log; (void)length; strcpy(displayed, status); }
@@ -87,7 +108,18 @@ static void ui_menu_select(int *choice, int next, int countdown, int *interacted
 { *choice = next; *interacted = 1; (void)countdown; }
 static void ui_draw_ios_boot_splash(void) {}
 static void usb_poll_command(void)
-{ poll_calls++; if (interrupt_poll && poll_calls == 1) assert(!menu_enter_fastboot()); }
+{
+    poll_calls++;
+    if (interrupt_poll && poll_calls == 1) assert(!menu_enter_fastboot());
+    menu_polls++;
+    painted += ui_on();     /* every poll here is the menu's: a reply drawing now covers it */
+    if (host_queries_from && poll_calls >= host_queries_from)
+        menu_host_command(host_queries[poll_calls % (sizeof(host_queries) / sizeof(host_queries[0]))]);
+    if (host_takeover && poll_calls == host_takeover_at) {
+        menu_host_command(host_takeover);
+        if (host_run) { usb_menu_interrupted = 0; kernels++; }
+    }
+}
 static void *USB = &live;
 static int usb_start(void) { return 1; }
 static void flush_log(void) {}
@@ -145,6 +177,21 @@ int main(int argc, char **argv)
         interrupt_poll = !strcmp(name, "menu-poll");
         assert(ui_boot_menu() == MENU_CHOICE_FASTBOOT);
         assert(usb_menu_interrupted && fastboot_idle_resident());
+    } else if (!strcmp(name, "menu-query")) {
+        host_queries_from = 1;
+        assert(ui_boot_menu() == MENU_CHOICE_IOS);
+        assert(menu_polls > 1000 && !painted);
+        assert(!usb_menu_interrupted && !boot_menu_active && ui_on());
+    } else if (!strcmp(name, "menu-takeover") || !strcmp(name, "menu-run")) {
+        /* the menu ends at the takeover, well inside its first second, not at the countdown */
+        uint64_t began = ticks;
+        host_run = !strcmp(name, "menu-run");
+        host_queries_from = !host_run;
+        host_takeover = host_run ? "oem run" : "download:00100000";
+        host_takeover_at = host_run ? 3 : 40;
+        assert(ui_boot_menu() == MENU_CHOICE_FASTBOOT && ticks - began < frequency);
+        assert(!painted && !boot_menu_active && ui_on() && kernels == host_run);
+        assert(host_run || (usb_menu_interrupted && fastboot_idle_resident()));
     } else if (!strcmp(name, "run-revokes")) {
         assert(!menu_enter_fastboot());
         run_selected();
@@ -178,12 +225,15 @@ int main(int argc, char **argv)
 
 
 def harness(sources):
-    ui, usb, wdt = (sources[p] for p in (UI, USB, WDT))
+    ui, usb, wdt, base = (sources[p] for p in (UI, USB, WDT, BASE))
     residency = function(usb, 'fastboot_idle_resident') if '\nfastboot_idle_resident(' in usb else (
         'static int fastboot_idle_resident(void) { return 0; }\n')
     body = '\n'.join(function(ui, n) for n in (
         'menu_enter_fastboot', 'boot_fallback_enter', 'boot_fallback_check', 'ui_boot_menu'))
-    body += residency + function(wdt, 'wdt_pet')
+    body += residency + function(wdt, 'wdt_pet') + function(ui, 'ui_on')
+    body += function(base, 'lc_starts') + function(base, 'lc_blocked_cmd')
+    body += function(usb, 'menu_host_command') if '\nmenu_host_command(' in usb else (
+        'static void menu_host_command(const char *cmd) { (void)lc_blocked_cmd(cmd); }\n')
     start = usb.index('\tif (menu_choice == MENU_CHOICE_ANDROID)')
     end = usb.index('\n\tfor (;;) {', start)
     body += ('static void entry_after_menu(int menu_choice, int have_payload, int usb_mode)\n{\n'
@@ -196,7 +246,8 @@ def harness(sources):
 
 
 CASES = ['recovery', 'fallback', 'unselected', 'ownership', 'menu-draw', 'menu-poll',
-         'run-revokes', 'manual', 'android', 'android-switch-failed', 'standalone', 'loader-only', 'usb-mode']
+         'menu-query', 'menu-takeover', 'menu-run', 'run-revokes', 'manual', 'android', 'android-switch-failed',
+         'standalone', 'loader-only', 'usb-mode']
 
 
 def run(sources, path):
@@ -214,7 +265,7 @@ def run(sources, path):
 
 
 def verify(args, directory):
-    sources = {p: (ROOT / p).read_text() for p in (UI, USB, WDT)}
+    sources = {p: (ROOT / p).read_text() for p in (UI, USB, WDT, BASE)}
     results = {'candidate': run(sources, directory / 'candidate')}
     assert all(row['passed'] for row in results['candidate']), results['candidate']
     if args.baseline_ref:
@@ -231,7 +282,13 @@ def verify(args, directory):
             'manual_not_resident': (USB,  '\t\tif (menu_choice == MENU_CHOICE_FASTBOOT) slot_maintain_current();\n\t\t(void)menu_enter_fastboot();', '\t\tif (menu_choice == MENU_CHOICE_FASTBOOT) slot_maintain_current();'),
             'loader_only_not_resident': (USB, '\t\tif (!boot_fallback_active) (void)menu_enter_fastboot();', ''),
             'run_keeps_residency': (USB, '\t\t\tusb_menu_interrupted = 0;', ''),
-            'menu_draw_clears': (UI, '\tusb_menu_interrupted = 0;\n\tui_fill', '\tui_fill'),
+            'menu_draw_clears': (UI, '\tusb_menu_interrupted = 0;\n\tboot_menu_active = 1;', '\tboot_menu_active = 1;'),
+            'menu_flag_after_draw': (UI, '\tboot_menu_active = 1;           /* before the first poll', '\t/* '),
+            'menu_paints': (UI, 'UI.ready && !boot_menu_active &&', 'UI.ready &&'),
+            'query_takes_over': (USB, 'if (boot_menu_active && lc_blocked_cmd(cmd)) {', 'if (boot_menu_active && (lc_blocked_cmd(cmd) || 1)) {'),
+            'takeover_ignored': (USB, 'if (boot_menu_active && lc_blocked_cmd(cmd)) {', 'if (boot_menu_active && lc_blocked_cmd(cmd) && 0) {'),
+            'run_boots_after_menu': (UI, '\t\tif (!boot_menu_active) {\n\t\t\t/* the host took over',
+                                     '\t\tif (usb_menu_interrupted) {\n\t\t\t/* the host took over'),
         }
         for gate in ('usb_menu_interrupted', '!boot_fallback_active', 'running_live == NULL',
                      '!kernel_resources_held', '!firmware_fault', '!held_irq_masked',
@@ -242,10 +299,12 @@ def verify(args, directory):
             if name.startswith('gate_'):
                 original = function(changed[path], 'fastboot_idle_resident')
                 changed[path] = changed[path].replace(original, original.replace(old, new, 1), 1)
-            elif name == 'menu_draw_clears':
+            elif name in ('menu_draw_clears', 'menu_flag_after_draw'):
+                assert old in changed[path], name
+                late = 'usb_menu_interrupted = 0;' if name == 'menu_draw_clears' else 'boot_menu_active = 1;'
                 changed[path] = changed[path].replace(old, new, 1).replace(
                     '\tui_draw_menu(choice, countdown, user_interacted);',
-                    '\tui_draw_menu(choice, countdown, user_interacted);\n\tusb_menu_interrupted = 0;', 1)
+                    '\tui_draw_menu(choice, countdown, user_interacted);\n\t' + late, 1)
             else:
                 assert old in changed[path], name
                 changed[path] = changed[path].replace(old, new, 1)

@@ -35,6 +35,29 @@ else
 	# a bare hex token would define the macro as a number
 	bid_flags=("-DLOADER_BUILD_ID=\"${BUILD_ID}\"")
 fi
+# LOADER_VERSION is what the boot menu and "getvar version-bootloader" show: a release passes its
+# tag (tools/release/build-all.sh with RELEASE_VERSION), at most 31 characters of [0-9A-Za-z._+-].
+# Unset, it is the first 12 hex of the commit the sources are said to be (BUILD_ID, else the last
+# commit of xnuloader/), with "-dirty" unless git shows xnuloader/ equal to that commit, untracked
+# files included. Without git it is "unknown".
+if [ -z "${LOADER_VERSION+x}" ]; then
+	commit=${BUILD_ID:-$(git log -1 --format=%H -- . 2>/dev/null || true)}
+	if [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+		LOADER_VERSION=${commit:0:12}
+		if ! git diff --quiet "$commit" -- . 2>/dev/null ||
+		    [ -n "$(git ls-files --others --exclude-standard -- . 2>/dev/null || echo untracked)" ]; then
+			LOADER_VERSION=$LOADER_VERSION-dirty
+		fi
+	else
+		LOADER_VERSION=unknown
+		echo "build.sh: no git commit for xnuloader/: the menu will show version unknown" >&2
+	fi
+elif [[ ! "$LOADER_VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]{0,30}$ ]]; then
+	echo "build.sh: LOADER_VERSION must be 1 to 31 characters of [0-9A-Za-z._+-], starting with a letter or digit" >&2
+	exit 1
+fi
+echo "build.sh: loader version $LOADER_VERSION" >&2
+bid_flags+=("-DLOADER_VERSION=\"${LOADER_VERSION}\"")
 clang "${bid_flags[@]}" --target=aarch64-unknown-windows -ffreestanding -fno-builtin -fno-stack-protector -fshort-wchar \
   -mgeneral-regs-only -O1 -Wall -Wextra -Wno-unused-parameter ${EXTRA_CFLAGS:-} -c loader.c -o loader.obj
 # /base: UEFI loads an image at its preferred address when that is free. The PE default (0x140000000)

@@ -37,6 +37,9 @@ static struct {
 } UI;
 
 static int boot_fallback_active;
+/* The boot menu, with the iOS splash after it, is on the panel and boots on its own when the
+ * countdown ends; menu_enter_fastboot() ends it. Replies to the host draw nothing meanwhile. */
+static int boot_menu_active;
 
 static uint64_t
 ui_now(void)
@@ -55,7 +58,8 @@ ui_freq(void)
 static int
 ui_on(void)
 {
-	return UI.ready && running_live == NULL && (!kernel_resources_held || boot_fallback_active) && !firmware_fault;
+	return UI.ready && !boot_menu_active && running_live == NULL && (!kernel_resources_held || boot_fallback_active) &&
+	    !firmware_fault;
 }
 
 static void
@@ -413,6 +417,49 @@ slot_update_menu_text(void)
 	menu_compose_badge(menu_badge_android, android_slot, "ACTIVE");
 }
 
+static const char *loader_version(void);   /* LC-BID in loader_06_usb_entry.inc */
+
+/* The kernel the iOS entry boots, by the version string inside it: "Darwin Kernel Version 25.6.0:
+ * <date>; <builder>:<name>/<config>" gives "Kernel Darwin 25.6.0  <name>". The menu footer shows
+ * it; a payload without a kernel, or a kernel without the string, leaves "Kernel unknown". */
+static char menu_kernel_text[80] = "Kernel unknown";
+
+static void
+menu_kernel_version(const uint8_t *k, uint64_t size)
+{
+	static const char key[] = "Darwin Kernel Version ";
+	const uint64_t klen = sizeof(key) - 1, cap = sizeof(menu_kernel_text) - 1;
+	uint64_t n = 0;
+
+	for (uint64_t at = 0; k != NULL && at + klen < size; at++) {
+		if (k[at] != 'D' || memcmp(k + at, key, klen) != 0 || k[at + klen] < '0' || k[at + klen] > '9') {
+			continue;
+		}
+		uint64_t p = at + klen, end = size - p > 256 ? p + 256 : size, f;
+		for (const char *c = "Kernel Darwin "; *c; c++) {
+			menu_kernel_text[n++] = *c;
+		}
+		while (p < end && n < cap && ((k[p] >= '0' && k[p] <= '9') || k[p] == '.')) {
+			menu_kernel_text[n++] = (char)k[p++];
+		}
+		while (p < end && k[p] != ';' && k[p] != 0) {
+			p++;            /* ": <date>" */
+		}
+		for (f = p + 2; f < end && k[f] != ':' && k[f] != '/' && k[f] != 0; f++) {
+		}
+		if (p + 2 < end && k[p] == ';' && f < end && k[f] == ':' && n + 2 < cap) {
+			menu_kernel_text[n++] = ' ';
+			menu_kernel_text[n++] = ' ';
+			for (f++; f < end && n < cap && k[f] > ' ' && k[f] < 0x7f && k[f] != '/'; f++) {
+				menu_kernel_text[n++] = (char)k[f];
+			}
+		}
+		menu_kernel_text[n] = 0;
+		break;
+	}
+	print("menu: %s\n", menu_kernel_text);
+}
+
 static efi_block_io *
 lun_get_bio(uint16_t target_lun, const char *probe_part)
 {
@@ -589,8 +636,12 @@ ui_draw_menu_footer(int countdown, int pct_remaining, int user_interacted, int r
 			ui_round_rect(card_x, bar_y, fill, 14, 7, 0, UI_WHITE, UI_WHITE, UI_TRACK_BG);
 		}
 		if (redraw_text) {
-			char cmsg[64] = "Auto-boot in 5s   -   Vol: Select   Pwr: Confirm";
-			cmsg[13] = (char)('0' + countdown);
+			char cmsg[64] = "Auto-boot in ";
+			int cn = 13 + ui_dec(cmsg + 13, (uint64_t)countdown);   /* 15 s with USB: two digits */
+			for (const char *c = "s   -   Vol: Select   Pwr: Confirm"; *c; c++) {
+				cmsg[cn++] = *c;
+			}
+			cmsg[cn] = 0;
 			int cw = ui_measure_text_ex(cmsg, 56, 2, 0);
 			ui_fill(0, text_y - 4, (int)SCREEN.width, 44, UI_BG);
 			ui_draw_text_ex(((int)SCREEN.width - cw) / 2, text_y, cmsg, 2, 56, UI_TEXT_SEC, UI_BG, 0, 0);
@@ -606,6 +657,14 @@ ui_draw_menu_footer(int countdown, int pct_remaining, int user_interacted, int r
 
 static int usb_menu_interrupted;
 static void usb_poll_command(void);
+
+static void
+ui_draw_menu_note(const char *text, int y)
+{
+	int x = ((int)SCREEN.width - ui_measure_text_ex(text, 80, 2, 0)) / 2;
+
+	ui_draw_text_ex(x > 24 ? x : 24, y, text, 2, 80, UI_TEXT_DIM, UI_BG, 0, 0);
+}
 
 static void
 ui_draw_menu(int choice, int countdown, int user_interacted)
@@ -631,6 +690,16 @@ ui_draw_menu(int choice, int countdown, int user_interacted)
 		usb_poll_command();
 	}
 	ui_draw_menu_footer(countdown, countdown * 20, user_interacted, 1);
+
+	/* below the countdown: the loader's version and the kernel the iOS entry boots */
+	char line[48] = "Loader ";
+	int n = 7;
+	for (const char *c = loader_version(); *c && n < (int)sizeof(line) - 1; c++) {
+		line[n++] = *c;
+	}
+	line[n] = 0;
+	ui_draw_menu_note(line, 1560);
+	ui_draw_menu_note(menu_kernel_text, 1608);
 }
 
 #define SPMI_ARB_CORE   ((uintptr_t)0x0c400000ULL)
@@ -751,6 +820,7 @@ ui_boot_menu(void)
 	UI.spin_at = ui_now();
 	UI.usb_chrome_drawn = 0;
 	usb_menu_interrupted = 0;
+	boot_menu_active = 1;           /* before the first poll: a takeover while the menu draws counts */
 	ui_fill(0, 0, (int)SCREEN.width, (int)SCREEN.height, UI_BG);
 	ui_draw_menu(choice, countdown, user_interacted);
 
@@ -758,17 +828,19 @@ ui_boot_menu(void)
 	poll_ticks = freq / 100;
 	if (poll_ticks == 0) poll_ticks = 1;
 	start_time = ui_now();
-	while (!usb_connected && !usb_menu_interrupted && ui_now() - start_time < (freq * 3) / 2) {
+	while (!usb_connected && boot_menu_active && ui_now() - start_time < (freq * 3) / 2) {
 		usb_poll_command();
 	}
 	start_time = ui_now();
 	last_spmi_poll = start_time;
 
 	while (1) {
-		for (int u = 0; u < 32 && !usb_menu_interrupted; u++) {
+		for (int u = 0; u < 32 && boot_menu_active; u++) {
 			usb_poll_command();
 		}
-		if (usb_menu_interrupted) {
+		if (!boot_menu_active) {
+			/* the host took over (menu_enter_fastboot); a host "oem run" run from inside this
+			 * loop clears usb_menu_interrupted on its way, the menu still must not boot after it */
 			choice = MENU_CHOICE_FASTBOOT;
 			break;
 		}
@@ -837,10 +909,10 @@ ui_boot_menu(void)
 		UI.usb_chrome_drawn = 0;
 		ui_draw_ios_boot_splash();
 		uint64_t splash_t0 = ui_now();
-		while (usb_connected && !usb_menu_interrupted && ui_now() - splash_t0 < freq / 2) {
+		while (usb_connected && boot_menu_active && ui_now() - splash_t0 < freq / 2) {
 			usb_poll_command();
 		}
-		if (usb_menu_interrupted) {
+		if (!boot_menu_active) {
 			choice = MENU_CHOICE_FASTBOOT;
 			UI_BOOT.active = 0;
 			ui_fill(0, 0, (int)SCREEN.width, (int)SCREEN.height, UI_BG);
@@ -848,6 +920,7 @@ ui_boot_menu(void)
 	} else {
 		ui_fill(0, 0, (int)SCREEN.width, (int)SCREEN.height, UI_BG);
 	}
+	boot_menu_active = 0;
 	return choice;
 }
 
@@ -973,6 +1046,7 @@ menu_enter_fastboot(void)
 		return "kernel resources are unavailable for recovery";
 	}
 	usb_menu_interrupted = 1;
+	boot_menu_active = 0;
 	boot_fallback_active = 0;
 	return NULL;
 }

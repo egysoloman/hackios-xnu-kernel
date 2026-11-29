@@ -261,3 +261,11 @@ static const unsigned char v57_identity_buttons_data[] = {
 	0x02, 0x00, 0x00, 0x00,
 };
 
+/* 1 properties */
+static const struct identity_prop v57_identity_audio[] = {
+	{ "acoustic-id", 0, 4 },
+};
+static const unsigned char v57_identity_audio_data[] = {
+	0x57, 0x1f, 0x00, 0x00,
+};
+

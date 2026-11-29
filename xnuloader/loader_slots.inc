@@ -134,6 +134,11 @@ slot_apply_active(char target_slot)
 static void
 slot_maintain_current(void)
 {
+	if (kernel_resources_held) {
+		/* a kernel without a proven return may still own the storage controller (LC rules) */
+		print("slot: loader GPT left as it is: kernel resources are held\n");
+		return;
+	}
 	if (loader_slot && !slot_apply_active(loader_slot))
 		print("slot: could not maintain loader GPT\n");
 }

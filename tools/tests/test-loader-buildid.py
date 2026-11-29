@@ -17,6 +17,13 @@ and the sentinel untouched. The captured valid argument then compiles a const ch
 consumer with the real C compiler. Both whole-loader
 -fsyntax-only variants run as well. The identifier is what the image claims to be: the
 manifest and the load record back what actually ran; no claim here is a cryptographic proof.
+
+The loader version (getvar version-bootloader, the boot menu footer) is checked the same way:
+LOADER_VERSION given to build.sh reaches the compiler as one quoted -DLOADER_VERSION argument,
+a malformed value stops the build before any tool runs, and unset it is derived from git: the
+12-hex commit of xnuloader/, "-dirty" when a tracked file differs from that commit or an
+untracked one is there, and "unknown" outside a repository (BUILD_ID alone gives its 12 hex
+with "-dirty", since nothing can show the tree equal to it).
 Usage: python3 tools/test-loader-buildid.py"""
 
 import importlib.util
@@ -70,13 +77,18 @@ int main(void)
 	bid_clean();
 	CK(fb_getvar_identity("version") == 1, "bid_version_answered");
 	bid_expect("OKAY0.5");
+	bid_clean();
+	CK(fb_getvar_identity("version-bootloader") == 1, "bid_loader_version_answered");
+	bid_expect("OKAY@VER@");
+	CK(!strncmp(loader_version_tag, "XNULOADER-VERSION:@VER@", sizeof(loader_version_tag)),
+	    "bid_loader_version_tag");
 	if (fail_count == 0) { printf("build-id checks passed\n"); } else { printf("%d failures\n", fail_count); }
 	return fail_count > 127 ? 127 : fail_count;
 }
 """
 
 
-def build_c(src, bid_expect):
+def build_c(src, bid_expect, ver_expect="unknown"):
     # only the blocks the identity answers reach: str_eq, the lifecycle core LC-USB leans on,
     # the ownership code behind usb_tx, the reply packer and the identifier itself
     blocks = [_base.extract(src, name) for name in ("LC-STR", "LC", "LC-USB", "LC-FB", "LC-BID")]
@@ -91,7 +103,8 @@ def build_c(src, bid_expect):
                                                  _base.read(EFIH), re.S).group(0)),
                          ("@PSCI@", _base._harness2.PSCI_STUB)):
         prelude = prelude.replace(token, value)
-    return (prelude + "\n" + "\n".join(blocks) + "\n" + BID_SCENARIOS + "\n").replace("@BID@", bid_expect)
+    return (prelude + "\n" + "\n".join(blocks) + "\n" + BID_SCENARIOS + "\n").replace(
+        "@BID@", bid_expect).replace("@VER@", ver_expect)
 
 
 MOCK_TOOL = r"""#!/bin/bash
@@ -110,13 +123,16 @@ exit 0
 """
 
 
-def run_build(tag, build_id="__unset__"):
+def run_build(tag, build_id="__unset__", version="__unset__", repo=False, edit=None):
     """Run a private copy of build.sh against mock clang and lld-link. The production xnuloader/
     directory and its real loader.obj are never touched. A sentinel loader.obj stands in for a
     previous build so the reject paths can show no tool ran. Returns the process, the recorded
-    argv per call, and the sentinel and loader.efi states afterwards."""
-    d = os.path.join(BUILD, "buildsh-" + tag)
-    shutil.rmtree(d, ignore_errors=True)
+    argv per call, and the sentinel and loader.efi states afterwards. repo=True runs it as the
+    xnuloader/ of a throwaway git repository with one commit instead, returning that commit in
+    place of the two states; edit(directory) changes the checkout before the build."""
+    top = os.path.join(BUILD, "buildsh-" + tag)
+    shutil.rmtree(top, ignore_errors=True)
+    d = os.path.join(top, "xnuloader") if repo else top
     os.makedirs(os.path.join(d, "bin"))
     for tool in ("clang", "lld-link"):
         path = os.path.join(d, "bin", tool)
@@ -130,10 +146,26 @@ def run_build(tag, build_id="__unset__"):
         f.write("OLD")   # a real object from an imaginary previous build
     shutil.copy(os.path.join(TOOLS, "..", "..", "xnuloader", "build.sh"), os.path.join(d, "build.sh"))
     env = dict(os.environ, PATH=os.path.join(d, "bin") + os.pathsep + os.environ["PATH"],
-               ARGVLOG=os.path.join(d, "argv.log"))
-    env.pop("BUILD_ID", None)
+               ARGVLOG=os.path.join(top, "argv.log"))
+    for name in ("BUILD_ID", "LOADER_VERSION", "GIT_DIR", "GIT_WORK_TREE"):
+        env.pop(name, None)
+    head = None
+    if repo:
+        git_env = dict(env, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@invalid", GIT_COMMITTER_NAME="t",
+                       GIT_COMMITTER_EMAIL="t@invalid")
+        with open(os.path.join(top, ".gitignore"), "w") as f:
+            f.write("/argv.log\n/xnuloader/bin/\n/xnuloader/loader.obj\n/xnuloader/loader.efi\n"
+                    "/xnuloader/loader-generic.efi\n")
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "loader"]):
+            subprocess.run(["git"] + args, cwd=top, env=git_env, check=True, capture_output=True)
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=top, capture_output=True, text=True,
+                              check=True).stdout.strip()
+        if edit is not None:
+            edit(d)
     if build_id != "__unset__":
-        env["BUILD_ID"] = build_id
+        env["BUILD_ID"] = head if build_id == "__head__" else build_id
+    if version != "__unset__":
+        env["LOADER_VERSION"] = version
     r = subprocess.run(["bash", os.path.join(d, "build.sh")], capture_output=True, text=True, env=env, cwd=d)
     calls = []
     if os.path.exists(env["ARGVLOG"]):
@@ -146,7 +178,14 @@ def run_build(tag, build_id="__unset__"):
                 elif p:
                     cur.append(p.decode())
     obj_now = open(sentinel).read() if os.path.exists(sentinel) else None
+    if repo:
+        return r, calls, head
     return r, calls, obj_now, os.path.exists(os.path.join(d, "loader.efi"))
+
+
+def version_args(calls):
+    clangs = [c for c in calls if c and c[0] == "clang"]
+    return [a for a in (clangs[0] if clangs else []) if a.startswith("-DLOADER_VERSION=")]
 
 
 def compile_run_extra(c_text, name, extra_flags):
@@ -215,9 +254,44 @@ def main():
         ck(r.returncode != 0 and "40-hex" in r.stderr and calls == [] and obj == "OLD" and not efi,
            "buildsh_rejects_" + tag)
 
+    # the loader version: given, malformed, and derived from git
+    r, calls, obj, efi = run_build("ver-unset")
+    ck(r.returncode == 0 and version_args(calls) == ['-DLOADER_VERSION="unknown"'] and "version unknown" in r.stderr,
+       "buildsh_version_unknown_outside_git")
+    r, calls, obj, efi = run_build("ver-bid", BID)
+    ck(r.returncode == 0 and version_args(calls) == ['-DLOADER_VERSION="' + BID[:12] + '-dirty"'],
+       "buildsh_version_from_unverifiable_bid_is_dirty")
+    r, calls, obj, efi = run_build("ver-given", BID, "v0.2.6")
+    ck(r.returncode == 0 and version_args(calls) == ['-DLOADER_VERSION="v0.2.6"'], "buildsh_version_given")
+    for tag, bad in (("empty", ""), ("space", "v0.2.6 beta"), ("dash", "-v1"), ("long", "v" + "1" * 31),
+                     ("newline", "v0.2.6\n"), ("quote", 'v0.2"6')):
+        r, calls, obj, efi = run_build("ver-bad-" + tag, BID, bad)
+        ck(r.returncode != 0 and calls == [] and obj == "OLD" and not efi and "LOADER_VERSION must be" in r.stderr,
+           "buildsh_version_rejects_" + tag)
+
+    def touch(d):
+        with open(os.path.join(d, "loader.c"), "a") as f:
+            f.write("/* changed */\n")
+
+    def extra(d):
+        with open(os.path.join(d, "loader_new.inc"), "w") as f:
+            f.write("/* not added */\n")
+    r, calls, head = run_build("ver-git-clean", repo=True)
+    ck(r.returncode == 0 and version_args(calls) == ['-DLOADER_VERSION="' + head[:12] + '"'], "buildsh_version_git_clean")
+    r, calls, head = run_build("ver-git-bid", "__head__", repo=True)
+    ck(r.returncode == 0 and version_args(calls) == ['-DLOADER_VERSION="' + head[:12] + '"'],
+       "buildsh_version_git_bid_clean")
+    r, calls, head = run_build("ver-git-edit", repo=True, edit=touch)
+    ck(r.returncode == 0 and version_args(calls) == ['-DLOADER_VERSION="' + head[:12] + '-dirty"'],
+       "buildsh_version_git_tracked_change")
+    r, calls, head = run_build("ver-git-new", repo=True, edit=extra)
+    ck(r.returncode == 0 and version_args(calls) == ['-DLOADER_VERSION="' + head[:12] + '-dirty"'],
+       "buildsh_version_git_untracked_file")
+
     rc, out = compile_run_extra(build_c(src, "unknown"), "bid-plain", [])
     ck(rc == 0 and "build-id checks passed" in out, "bid_plain_reports_unknown\n" + out)
-    rc, out = compile_run_extra(build_c(src, BID), "bid-given", ["-DLOADER_BUILD_ID=\"" + BID + "\""])
+    rc, out = compile_run_extra(build_c(src, BID, "v0.2.6"), "bid-given",
+                                ["-DLOADER_BUILD_ID=\"" + BID + "\"", "-DLOADER_VERSION=\"v0.2.6\""])
     ck(rc == 0 and "build-id checks passed" in out, "bid_define_reports_value\n" + out)
 
     mutations = [
@@ -225,6 +299,9 @@ def main():
         ("mut_bid_default", '#define LOADER_BUILD_ID "unknown"   /* no build-time id was given: the answer says so */',
                            '#define LOADER_BUILD_ID "0.5"   /* mutated */'),
         ("mut_bid_branch", '\t} else if (str_eq(var, "build-id")) {\n\t\tfb_reply("OKAY", LOADER_BUILD_ID);\n', '\t'),
+        ("mut_ver_value", '\t\tfb_reply("OKAY", loader_version());\n', '\t\tfb_reply("OKAY", "v0.2.6");\n'),
+        ("mut_ver_tag", 'loader_version_tag[] = "XNULOADER-VERSION:" LOADER_VERSION;',
+                        'loader_version_tag[] = "XNULOADER-VERSION " LOADER_VERSION;'),
     ]
     for name, old, new in mutations:
         if src.count(old) != 1:

@@ -185,6 +185,7 @@ static efi_block_io *block_bios[4];
 static uint8_t ufs_buffer[65536];
 static uint32_t ufs_crc32(const void *d, uint64_t n) { (void)d; (void)n; return 0; }
 static efi_block_io *find_partition_named(const char16 *n, uint64_t l) { (void)n; (void)l; return NULL; }
+static const char *loader_version(void) { return "v9.8.7"; }
 
 #include "loader_06a_screen_ui.inc"
 static void usb_poll_command(void) { fake_cntvct += 1920000ULL; }
@@ -211,6 +212,25 @@ int main(void) {
     slot_update_menu_text();
     ui_draw_menu(MENU_CHOICE_IOS, 5, 0);
     if (count_nonzero_in_band(fb, 200, 1520) < 50000) return 1;
+    /* under the countdown: the loader's version and the kernel's, two dim lines */
+    if (count_nonzero_in_band(fb, 1556, 1600) < 1000 || count_nonzero_in_band(fb, 1604, 1648) < 1000) return 11;
+
+    /* the kernel's own version string: a format string is passed over, the builder field kept */
+    static const char ours[] = "xx\0Darwin Kernel Version %s\0..Darwin Kernel Version 25.6.0: Mon Oct 26 12:50:44 "
+        "CST 2026; builder:xnu12377[xnu-12377.121.6-1-gaec10a9-dirty]/BUILD/obj/DEVELOPMENT_ARM64_BCM2837\0tail";
+    menu_kernel_version((const uint8_t *)ours, sizeof(ours));
+    if (strcmp(menu_kernel_text, "Kernel Darwin 25.6.0  xnu12377[xnu-12377.121.6-1-gaec10a9-dirty]") != 0) return 12;
+    static const char apple[] = "Darwin Kernel Version 25.6.0: Thu Aug 14 21:39:27 PDT 2026; "
+        "root:xnu-12377.121.6~1/RELEASE_ARM64_T8140";
+    menu_kernel_version((const uint8_t *)apple, sizeof(apple) - 1);
+    if (strcmp(menu_kernel_text, "Kernel Darwin 25.6.0  xnu-12377.121.6~1") != 0) return 13;
+    static const char cut[] = "....Darwin Kernel Version 25.6";
+    menu_kernel_version((const uint8_t *)cut, sizeof(cut) - 1);
+    if (strcmp(menu_kernel_text, "Kernel Darwin 25.6") != 0) return 14;
+    strcpy(menu_kernel_text, "Kernel unknown");
+    menu_kernel_version((const uint8_t *)"Darwin Kernel Version x", 23);
+    menu_kernel_version(NULL, 1u << 20);
+    if (strcmp(menu_kernel_text, "Kernel unknown") != 0) return 15;
 
     ui_draw_ios_boot_splash();
     if (count_nonzero_in_band(fb, 450, 2380) < 10000) return 2;

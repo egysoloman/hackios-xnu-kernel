@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Take the identity of an iPhone from its real device tree, for the loader to hand to XNU.
 
-usage: mkidentity.py [--prefix PREFIX] [--buttons] DeviceTree.<board>.bin > identity.h
+usage: mkidentity.py [--prefix PREFIX] [--buttons] [--audio] DeviceTree.<board>.bin > identity.h
 
 PREFIX goes in front of every name the header defines (identity_root ... become PREFIXidentity_root ...),
-so that the loader can carry the identities of several iPhones (identity_v57.h: --prefix v57_ --buttons).
+so that the loader can carry the identities of several iPhones (identity_v57.h: --prefix v57_ --buttons
+--audio, from out/ipsw/v57/26/DeviceTree.v57ap.bin).
 --buttons also copies /buttons/home-button-type, which MobileGestalt uses for home-gesture selection.
+--audio also copies /product/audio/acoustic-id, MobileGestalt's AcousticID: the number of the phone's
+audio tunings in the system image (/Library/Audio/Tunings/AID<n>). It is the only audio property taken.
 
 The input is the device tree itself, i.e. the payload of Firmware/all_flash/DeviceTree.<board>.im4p
 of the IPSW, decompressed: "ipsw img4 im4p extract DeviceTree.d22ap.im4p -o DeviceTree.d22ap.bin".
@@ -71,9 +74,10 @@ def emit(label, props, skip):
 def main():
     global PREFIX
     args = sys.argv[1:]
-    buttons = '--buttons' in args
-    if buttons:
-        args.remove('--buttons')
+    buttons, audio = '--buttons' in args, '--audio' in args
+    for flag in ('--buttons', '--audio'):
+        if flag in args:
+            args.remove(flag)
     if args[:1] == ['--prefix']:
         PREFIX, args = args[1], args[2:]
     raw = open(args[0], 'rb').read()
@@ -96,6 +100,11 @@ def main():
     emit('identity_camera', product['camera'][0], ('name', 'AAPL,phandle'))
     if buttons:
         emit('identity_buttons', [('home-button-type', home_type)], ())
+    if audio:
+        acoustic = dict(product.get('audio', ([], []))[0]).get('acoustic-id')
+        if acoustic is None or len(acoustic) != 4:
+            sys.exit('--audio requires a four-byte /product/audio/acoustic-id')
+        emit('identity_audio', [('acoustic-id', acoustic)], ())
 
 
 if __name__ == '__main__':

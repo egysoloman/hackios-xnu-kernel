@@ -179,6 +179,7 @@ install_exception_hook(void)
 
 struct payload_info {
 	const uint8_t *kernel;
+	uint64_t kernel_size;
 	const uint8_t *ramdisk;
 	uint32_t ramdisk_size;
 	const uint8_t *resident_image;
@@ -292,6 +293,7 @@ parse_payload(struct payload_info *pi, int verbose)
 			pi->ramdisk_size = e->size;
 		} else if (str_eq(e->name, "kernel")) {
 			pi->kernel = p + sizeof(*e);
+			pi->kernel_size = e->size;
 		} else if (str_eq(e->name, "cmdline")) {
 			if (!nul_within(text, e->size)) {
 				bad = 1;
