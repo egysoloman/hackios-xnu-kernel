@@ -10,6 +10,9 @@ ios26/ (started at 0x180000000):
     32 bytes: uuid[16], address u64, textSegmentSize u32, pathOffset u32;
   - arm64e pointer layouts come from each mapping's slide-info version: v3
     authenticated offsets are 32 bits; v5 runtime offsets are 34 bits;
+  - a v5 blob is a 24-byte header (version, page size, page count, value_add) and one u16
+    per page: the byte offset of the page's first pointer slot, 0xffff for none; each slot's
+    bits 52..62 give the distance to the next slot in 8-byte strides, 0 ending the chain;
   - the arm64 cache stores absolute low-36-bit targets with flag bits in 36..43.
 """
 
@@ -162,11 +165,38 @@ class Cache:
                     continue
                 if length_info < 24 or off + length_info > size:
                     raise CacheError(f'invalid slide info in {path}')
-                version, _page_size, pages, base = struct.unpack('<III4xQ', self.peek(off, 24, path))
+                version, page_size, pages, base = struct.unpack('<III4xQ', self.peek(off, 24, path))
                 if version in (3, 5) and 24 + pages * 2 > length_info:
                     raise CacheError(f'truncated v{version} page starts in {path}')
-                infos.append((addr, addr + length, version, base))
+                infos.append((addr, addr + length, version, base, path, off, page_size, pages))
         return infos
+
+    def pointer_slots(self, lo, hi):
+        """Yield (slot address, raw value) for every v5 pointer slot in [lo, hi)."""
+        for start, end, version, _base, path, off, page_size, pages in self._slide_infos:
+            if end <= lo or hi <= start:
+                continue
+            if version != 5:
+                raise CacheError(f'pointer slots need slide-info v5, {path} has v{version}')
+            starts = struct.unpack_from(f'<{pages}H', self.peek(off + 24, pages * 2, path))
+            first = max(0, (lo - start) // page_size)
+            last = min(pages, (hi - start + page_size - 1) // page_size)
+            for index in range(first, last):
+                slot = starts[index]
+                if slot == 0xffff:
+                    continue
+                page_addr = start + index * page_size
+                page = self.read(page_addr, page_size)
+                while True:
+                    raw = struct.unpack_from('<Q', page, slot)[0]
+                    if lo <= page_addr + slot < hi:
+                        yield page_addr + slot, raw
+                    step = (raw >> 52) & 0x7ff
+                    if not step:
+                        break
+                    slot += step * 8
+                    if slot + 8 > page_size:
+                        raise CacheError(f'pointer chain leaves page {page_addr:#x}')
 
     def where(self, addr):
         """(path, file offset, initprot) of the file backing a virtual address."""
@@ -196,7 +226,7 @@ class Cache:
         if raw == 0:
             return None
         if self.arch == 'arm64e':
-            formats = {(version, base) for start, end, version, base in self._slide_infos
+            formats = {(version, base) for start, end, version, base, *_ in self._slide_infos
                        if address is None or start <= address < end}
             if len(formats) != 1:
                 raise CacheError('pointer requires one slide layout; supply its mapped address')

@@ -13,7 +13,11 @@ holds a file offset. Layout rules that matter:
     subcache file that hosts the shared linkedit region, so each referenced blob is
     copied on its own, not as one span;
   - the symbol table keeps its entries but gets a rebuilt string table; the cached
-    string table is tens of megabytes of a pool shared by every image.
+    string table is tens of megabytes of a pool shared by every image;
+  - data pointers stay in the cache's compressed slide-info encoding unless
+    flatten_pointers is set, which rewrites every pointer slot of the copied segments
+    with its unslid target. Static tools then see ObjC metadata and data cross references;
+    a target outside the shared region is left encoded and counted as unresolved.
 
 The output is meant for static tools (otool, llvm-objdump, idalib), not for loading.
 """
@@ -182,10 +186,11 @@ def _align_congruent(value, vmaddr, page=PAGE):
 
 
 class Extractor:
-    def __init__(self, cache, image, compact_symbols=True, log=print):
+    def __init__(self, cache, image, compact_symbols=True, flatten_pointers=False, log=print):
         self.cache = cache
         self.image = image
         self.compact_symbols = compact_symbols
+        self.flatten_pointers = flatten_pointers
         self.log = log
         self.macho = MachO(cache, image.address)
         self.segments = self.macho.segments
@@ -373,6 +378,8 @@ class Extractor:
                     continue
                 self._copy(seg.vmaddr, seg.filesize, out, place_off)
                 self.stats['segments'] += 1
+                if self.flatten_pointers:
+                    self._flatten(seg, out, place_off)
             if symtab_patch:
                 p, symoff, stroff, strsize = symtab_patch
                 out.seek(symoff)
@@ -393,6 +400,18 @@ class Extractor:
         self.stats['output_bytes'] = cursor
         return self.stats
 
+    def _flatten(self, seg, out, out_off):
+        region_end = self.cache.shared_region_start + self.cache.shared_region_size
+        for slot, raw in self.cache.pointer_slots(seg.vmaddr, seg.vmaddr + seg.filesize):
+            # The top byte of a plain pointer is a tag; static tools want the address.
+            target = self.cache.decode(raw, slot) & ((1 << 56) - 1)
+            if not self.cache.shared_region_start <= target < region_end:
+                self.stats['pointers_unresolved'] = self.stats.get('pointers_unresolved', 0) + 1
+                continue
+            out.seek(out_off + slot - seg.vmaddr)
+            out.write(struct.pack('<Q', target))
+            self.stats['pointers'] = self.stats.get('pointers', 0) + 1
+
     def _copy(self, addr, size, out, out_off, chunk=4 << 20):
         out.seek(out_off)
         done = 0
@@ -402,8 +421,9 @@ class Extractor:
             done += n
 
 
-def extract(cache, image, out_path, compact_symbols=True, log=print):
-    return Extractor(cache, image, compact_symbols=compact_symbols, log=log).run(out_path)
+def extract(cache, image, out_path, compact_symbols=True, flatten_pointers=False, log=print):
+    return Extractor(cache, image, compact_symbols=compact_symbols,
+                     flatten_pointers=flatten_pointers, log=log).run(out_path)
 
 
 def _uleb(buf, p):

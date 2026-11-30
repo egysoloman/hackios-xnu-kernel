@@ -5,7 +5,7 @@
   dsc.py [--cache DIR] images [--filter TEXT] [--limit N]
   dsc.py [--cache DIR] map ADDR [ADDR ...]
   dsc.py [--cache DIR] image NAME
-  dsc.py [--cache DIR] extract NAME -o OUT [--no-compact-symbols]
+  dsc.py [--cache DIR] extract NAME -o OUT [--no-compact-symbols] [--flatten-pointers]
   dsc.py [--cache DIR] vtscan NAME [--section SECT ...] [--min-slots N]
   dsc.py [--cache DIR] slots ADDR [--count N] [--strings [N]]
   dsc.py [--cache DIR] vtmatch ADDR --other-cache DIR --other-vt ADDR
@@ -118,12 +118,16 @@ def cmd_image(cache, args):
 def cmd_extract(cache, args):
     image = cache.find_image(args.name)
     stats = macho.extract(cache, image, args.output,
-                          compact_symbols=not args.no_compact_symbols)
+                          compact_symbols=not args.no_compact_symbols,
+                          flatten_pointers=args.flatten_pointers)
     print(f'extracted {image.path} -> {args.output}')
     print(f'  segments copied: {stats["segments"]}')
     print(f'  linkedit blobs:  {stats["linkedit_blobs"]} ({stats["linkedit_bytes"]:#x} bytes)')
     print(f'  symbols:         {stats["symbols"]} (string table {stats["strtab_bytes"]:#x} bytes)')
     print(f'  output size:     {stats["output_bytes"]:#x} bytes')
+    if args.flatten_pointers:
+        print(f'  pointers:        {stats.get("pointers", 0)} rewritten, '
+              f'{stats.get("pointers_unresolved", 0)} outside the shared region')
 
 
 def cmd_vtscan(cache, args):
@@ -259,6 +263,8 @@ def build_parser():
     p.add_argument('-o', '--output', required=True)
     p.add_argument('--no-compact-symbols', action='store_true',
                    help='copy the original symbol and string tables instead of rebuilding them')
+    p.add_argument('--flatten-pointers', action='store_true',
+                   help='rewrite slide-info encoded data pointers with their targets (arm64e, v5)')
 
     p = add('vtscan', cmd_vtscan, 'find vtable candidates in const sections')
     p.add_argument('name')
